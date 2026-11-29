@@ -1,11 +1,12 @@
 {
-  "about": "Per-tape mixer pages 2, 3 and 4, the master effect, its switch and a pack's effect riding it, the mixer's two memories M1 and M2, and the tape speed: the master EQ's three values, the master effect's type and eight values, whether it is on, the pack's effect on the master if any, the compressor's four values, M1 and M2, and the tape's speed are kept with each tape as the member save_mod, through level 7 of the base. A tape loaded takes its own; a tape with none takes the values the unit had at the start. It changes no place of the firmware and needs the base.",
+  "about": "Per-tape mixer pages 2, 3 and 4, the master effect, its switch and a pack's effect riding it, the mixer's two memories M1 and M2, and the tape speed, kept with each tape as the member save_mod through level 7 of the base; and, from version 5, the synth's and the drum's eight slots, with their samples, kept in a folder of each tape's own (save mod tape 1 to 8, shown in the disk mode). Version 6 puts a tape's slots back when the tape is loaded. It changes no place of the firmware and needs the base.",
   "name": "save mod",
-  "version": 4,
+  "version": 6,
   "interface": 1,
   "build": "build_save_mod",
   "sources": [
     "examples/save-mod/save-mod.cpp",
+    "examples/save-mod/tape-plan.cpp",
     "examples/save-mod/save-mod_card.s"
   ],
   "works_with": [],
@@ -18,7 +19,40 @@
     "pick": null,
     "pictures": false,
     "input": null,
-    "folders": [],
+    "folders": [
+      {
+        "name": "save mod tape 1",
+        "place": "save-mod-tape-1"
+      },
+      {
+        "name": "save mod tape 2",
+        "place": "save-mod-tape-2"
+      },
+      {
+        "name": "save mod tape 3",
+        "place": "save-mod-tape-3"
+      },
+      {
+        "name": "save mod tape 4",
+        "place": "save-mod-tape-4"
+      },
+      {
+        "name": "save mod tape 5",
+        "place": "save-mod-tape-5"
+      },
+      {
+        "name": "save mod tape 6",
+        "place": "save-mod-tape-6"
+      },
+      {
+        "name": "save mod tape 7",
+        "place": "save-mod-tape-7"
+      },
+      {
+        "name": "save mod tape 8",
+        "place": "save-mod-tape-8"
+      }
+    ],
     "asks": [
       {
         "kind": "keeps",

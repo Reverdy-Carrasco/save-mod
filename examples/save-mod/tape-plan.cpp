@@ -1,0 +1,742 @@
+// save mod, version 5 and later: the synth's and the drum's eight slots kept with each tape, beside the member
+// `save_mod` of save-mod.cpp, which this file leaves as it is.
+//
+// What the owner meets:
+//   each tape has a folder of its own, shown in the disk mode beside the unit's: `save mod tape 1` to `save mod tape 8`
+//   (on the unit's disk user/pf/save-mod-tape-1/ to user/pf/save-mod-tape-8/), tape N being the tape list's tape N.
+//   It holds, under the unit's own names:
+//     synth_slots.json, drum_slots.json   the slots the tape keeps: a JSON object whose members "0" to "7" are slot
+//                                         1 to 8, each the slot's object as the unit wrote it into its own file
+//                                         user/synth_slots.json or user/drum_slots.json, byte for byte
+//     synth_N.raw, drum_N.raw             the sample of a kept slot that plays the synth's sampler or the drum's
+//                                         sampler, a copy of the unit's user/audio/synth/synth_N.raw or
+//                                         user/audio/drum/drum_N.raw, N the slot from 0
+//   a slot changes on the active tape (a sound loaded, a knob turned, a sample dropped): once the unit has written
+//     its own file, the tape's folder takes that slot within a second or so (its sample first, then its object)
+//   a tape the unit makes (a new tape, or a copy): what its folder held is from a tape that is gone; each file is
+//     renamed old_<name>, and the folder starts empty
+//   [version 6 only] another tape is loaded: each slot its folder keeps and that differs from the unit's is put back,
+//     its sample first, the way the unit itself puts a sound on a slot. A slot the folder does not keep is left as
+//     it is
+//
+// How, all on the display thread but the put-back of version 6:
+//   every POLL_FRAMES frames, one of the unit's two files is read whole, synth and drum by turns, and each slot's
+//     object is held by a hash against what it was; each kept sample's size too. A slot that changed is taken
+//   a sample is copied 32 KiB a frame (the unit's write of a megabyte took some 312 ms in one go), into tmp/ first and
+//     renamed over the tape's file; then the tape's file of that kind is written anew the same way, as the base writes
+//     a pack's file (module/build_r2_folders.cpp of open-field, op1f_write): a temporary file opened "w+b", written,
+//     closed, renamed over the file and held by the file's size afterwards. A step that fails takes the temporary off
+//     the disk and leaves the tape's file as it was
+//   nothing is written while the disk mode is open: a copy under way is given up and taken again later
+//   [version 6] the put-back: the samples are copied into user/audio/ the same way, then one job is posted to the
+//     firmware's worker, the thread the unit loads its sounds on, which for each slot: writes the slot's object into
+//     the unit's file, puts it on the slot, and has the slot's sample read back. Its end is waited for before
+//     anything else is read
+//
+// The firmware's functions this file calls, OS 1.7.3 (none is changed: the pack has no place in the firmware):
+//   0x8c051f9c  int file_size(const char* path): -1 for no file
+//   0x8c05206c  int make_folders(const char* path): the parts a slash ends
+//   0x8fcba988  int open(const char* path, const char* mode): the file class's open, "rb" or "w+b"; -1 when it fails
+//   0x8fcba954  int read(void* buffer, u32 size, u32 count, int handle): the count read
+//   0x8fcba8c0  int write(const void* data, u32 size, u32 count, int handle): the count written
+//   0x8fcba8ac  void close(int handle)
+//   0x8c051f88  int rename(const char* from, const char* to): not 0 when it was made; a target there is replaced
+//   0x8fcbefb4  int file_remove(const char* path)
+//   0x8fc219a8  int tape_now(void): the tape the unit is on, 0 to 7 (the tape list's tape 1 to 8), -1 for none. Read
+//               where the unit writes its tape's file, user/tape<N+1>.json
+// and, in version 6 only, for the put-back:
+//   0x8d4eb734  void post(u32 arg, u32 flag, void (*job)(u32 arg)): has the firmware's worker call job(arg), later,
+//               on its own thread; the unit's start posts the reading of its slots' samples this way, with flag 0
+//   0x8c085ba8  void json_ctor(void* value, int kind), 0x8c0844e0 void json_dtor(void* value)
+//   0x8c0534d0  int json_read_file(const char* path, void* document): not 0 when read and parsed
+//   0x8c085068  int json_has(const void* value, const char* key), 0x8c084f74 const void* json_get(value, key)
+//   0x8d4fdff4  void synth_store(int slot, const void* sound): the slot's object written into user/synth_slots.json
+//               (read whole, the slot's object set, written through tmp/ and renamed), as the unit does when it puts
+//               a sound on a slot
+//   0x8d4fe0c8  void drum_store(int slot, const void* sound): the same for user/drum_slots.json
+//   0x8d4f6c3c  void synth_put(void* record, int slot, const void* sound, int flag) and 0x8d4f6748 drum_put: the
+//               sound put on the slot (docs/firmware-interfaces.md of open-field), flag 0 as the unit's own calls
+//               hand it; the records are 52 bytes a slot from 0x080235dc (synth) and 0x0802377c (drum)
+//   0x8d4f7594  void synth_sample_read(int slot) and 0x8d4f7628 drum_sample_read: the slot's sample read back from
+//               user/audio/synth/synth_N.raw or user/audio/drum/drum_N.raw, as the unit does at its start
+//
+// The module links no runtime: nothing is divided, no memory is asked for, no library is called.
+
+#ifndef TAPE_PLAN_RESTORE
+#define TAPE_PLAN_RESTORE 1
+#endif
+
+#ifdef SAVE_MOD_HOST
+#include "../../tests/mock-firmware.h"                    // the computer's stand-ins: a disk in memory, the calls below
+#else
+#include "build_r6e_card.h"
+#endif
+#include "tape-plan.h"
+
+typedef unsigned int u32;
+
+extern "C" const Op1fCard op1f_card_save_mod OP1F_NAMED("op1f_card_save_mod");
+extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsigned made) OP1F_NAMED("save_mod_slots_frame");
+
+#ifndef SAVE_MOD_HOST
+typedef int (*FileSizeFn)(const char* path);
+typedef int (*MakeFoldersFn)(const char* path);
+typedef int (*OpenFn)(const char* path, const char* mode);
+typedef int (*ReadFn)(void* buffer, u32 size, u32 count, int handle);
+typedef int (*WriteFn)(const void* data, u32 size, u32 count, int handle);
+typedef void (*CloseFn)(int handle);
+typedef int (*RenameFn)(const char* from, const char* to);
+typedef int (*RemoveFn)(const char* path);
+typedef int (*TapeNowFn)(void);
+#define STOCK_FILE_SIZE ((FileSizeFn)0x8c051f9cu)
+#define STOCK_MAKE_FOLDERS ((MakeFoldersFn)0x8c05206cu)
+#define STOCK_OPEN ((OpenFn)0x8fcba988u)
+#define STOCK_READ ((ReadFn)0x8fcba954u)
+#define STOCK_WRITE ((WriteFn)0x8fcba8c0u)
+#define STOCK_CLOSE ((CloseFn)0x8fcba8acu)
+#define STOCK_RENAME ((RenameFn)0x8c051f88u)
+#define STOCK_REMOVE ((RemoveFn)0x8fcbefb4u)
+#define STOCK_TAPE_NOW ((TapeNowFn)0x8fc219a8u)
+
+#if TAPE_PLAN_RESTORE
+typedef void (*JobFn)(u32 arg);
+typedef void (*PostFn)(u32 arg, u32 flag, JobFn job);
+typedef void (*JsonCtorFn)(void* value, int kind);
+typedef void (*JsonDtorFn)(void* value);
+typedef int (*JsonReadFileFn)(const char* path, void* document);
+typedef int (*JsonHasFn)(const void* value, const char* key);
+typedef const void* (*JsonGetFn)(const void* value, const char* key);
+typedef void (*StoreFn)(int slot, const void* sound);
+typedef void (*PutFn)(void* record, int slot, const void* sound, int flag);
+typedef void (*SampleReadFn)(int slot);
+#define STOCK_POST ((PostFn)0x8d4eb734u)
+#define STOCK_JSON_CTOR ((JsonCtorFn)0x8c085ba8u)
+#define STOCK_JSON_DTOR ((JsonDtorFn)0x8c0844e0u)
+#define STOCK_JSON_READ_FILE ((JsonReadFileFn)0x8c0534d0u)
+#define STOCK_JSON_HAS ((JsonHasFn)0x8c085068u)
+#define STOCK_JSON_GET ((JsonGetFn)0x8c084f74u)
+// Each by its kind, 0 synth and 1 drum. Written as code, not as tables: a table of addresses made pointers would be
+// set by code at the start, which a pack has none of.
+#define STOCK_STORE(kind) ((kind) ? (StoreFn)0x8d4fe0c8u : (StoreFn)0x8d4fdff4u)
+#define STOCK_PUT(kind) ((kind) ? (PutFn)0x8d4f6748u : (PutFn)0x8d4f6c3cu)
+#define STOCK_SAMPLE_READ(kind) ((kind) ? (SampleReadFn)0x8d4f7628u : (SampleReadFn)0x8d4f7594u)
+#endif
+#endif  // SAVE_MOD_HOST
+#if TAPE_PLAN_RESTORE
+static const u32 RECORDS[2] = { 0x080235dcu, 0x0802377cu };
+enum { RECORD_BYTES = 52, JOB_FRAMES_MOST = 1200, JOB_FRAMES_GIVE_UP = 3600 };
+#endif
+
+using plan::Span;
+
+enum { KINDS = 2, SLOTS = plan::SLOTS, TAPES = 8, TEXT_ROOM = 65536, CHUNK = 32768, POLL_FRAMES = 30,
+       PATH_ROOM = 64, LINES_MOST = 48, SETTLE_FRAMES = 30 };
+
+static const char LOG_FILE[] = "op1f/save_mod_slots.cpp";   // the log shows "save_mod_slots"
+static const char* const KIND_NAME[2] = { "synth", "drum" };
+static const char* const UNIT_FILE[2] = { "user/synth_slots.json", "user/drum_slots.json" };
+static const char* const UNIT_AUDIO[2] = { "user/audio/synth/", "user/audio/drum/" };
+static const char* const SLOTS_NAME[2] = { "synth_slots.json", "drum_slots.json" };
+static const char FOLDER_HEAD[] = "user/pf/save-mod-tape-";   // and the tape's number, 1 to 8, and a slash
+static const char TEMP_TEXT[] = "tmp/save_mod_slots.part";
+static const char TEMP_RAW[] = "tmp/save_mod_raw.part";
+static const char TEMP_FOLDER[] = "tmp/";
+static const char READ_MODE[] = "rb";
+static const char WRITE_MODE[] = "w+b";
+static const char OLD[] = "old_";
+
+// What the pack is doing, one thing at a time.
+enum Work {
+    IDLE,
+    TAKE_COPY,                                            // a changed slot's sample copied into the tape's folder
+    TAKE_WRITE,                                           // then the tape's file of that kind written
+#if TAPE_PLAN_RESTORE
+    BACK_COPY,                                            // the put-back: the tape's samples copied into user/audio/
+    BACK_WAIT,                                            // the worker's job posted, its end waited for
+#endif
+};
+
+// A copy of one file into another, a chunk a frame.
+struct Copy {
+    int from, to;                                         // the handles, -1 when not open
+    int size;
+    u32 done;
+    char source[PATH_ROOM], target[PATH_ROOM];
+};
+
+static char unit_text[TEXT_ROOM];                         // the unit's file of a kind, as last read
+static char tape_text[TEXT_ROOM];                         // the tape's file of a kind
+static char chunk[CHUNK];
+
+static struct {
+    u32 started, lines;
+    int tape;                                             // the tape the slots are taken for: 0 to 7, -1 for none
+    u32 known[KINDS];                                     // the baseline holds this kind's slots
+    u32 base_hash[KINDS][SLOTS];                          // each slot's object as last taken or found
+    int base_size[KINDS][SLOTS];                          // each slot's sample's size as last taken or found, -1 none
+    u32 poll_frames, poll_kind;
+    u32 pending_load, pending_made;                       // a load told and not handled yet
+    u32 flush;                                            // kinds still to be read for the tape before the load
+    u32 settle;                                           // frames to wait before the baseline is read again
+    Work work;
+    u32 kind;                                             // of the work under way
+    u32 mask;                                             // its slots
+    u32 sample_mask;                                      // its slots whose sample is to be copied
+    u32 slot;                                             // the slot whose sample is being copied
+    u32 unit_bytes;
+    Span unit_slots[SLOTS];
+    int unit_sizes[SLOTS];
+    Copy copy;
+    u32 taken, refused;                                   // counts for the lines
+#if TAPE_PLAN_RESTORE
+    u32 back_kind;                                        // the kind the put-back is at
+    u32 wait_frames;
+    u32 back_again;                                       // a put-back given up for the disk mode, to begin again
+    u32 worker_lost;                                      // a job the worker never ran: nothing more is posted
+#endif
+} p;
+
+#if TAPE_PLAN_RESTORE
+// Shared with the worker's job: written before the post, read by the job; the job's answer read after `job_done`.
+static char job_path[PATH_ROOM];
+static volatile u32 job_done;
+static volatile int job_answer;
+static u32 job_doc[4];                                     // the job's JSON value: 12 bytes the firmware's, 16 kept
+#endif
+
+// ---------------------------------------------------------------- lines
+
+static void say(int level, int line, const char* format, int a = 0, int b = 0, int c = 0) {
+    if (p.lines >= (u32)LINES_MOST) return;
+    ++p.lines;
+    op1f_log(level, LOG_FILE, line, format, a, b, c);
+}
+
+static void say_text(int level, int line, const char* format, const char* text, int a = 0, int b = 0) {
+    if (p.lines >= (u32)LINES_MOST) return;
+    ++p.lines;
+    op1f_log(level, LOG_FILE, line, format, text, a, b);
+}
+
+// ---------------------------------------------------------------- paths
+
+static u32 put(char* out, u32 at, const char* text) {
+    while (*text && at + 1 < (u32)PATH_ROOM) out[at++] = *text++;
+    out[at] = 0;
+    return at;
+}
+
+static u32 put_digit(char* out, u32 at, u32 digit) {
+    if (at + 1 < (u32)PATH_ROOM) out[at++] = (char)('0' + digit);
+    out[at] = 0;
+    return at;
+}
+
+// user/pf/save-mod-tape-<tape + 1>/
+static u32 folder_path(char* out, int tape) {
+    u32 at = put(out, 0, FOLDER_HEAD);
+    at = put_digit(out, at, (u32)tape + 1u);
+    return put(out, at, "/");
+}
+
+static void tape_slots_path(char* out, int tape, u32 kind, const char* before = "") {
+    u32 at = folder_path(out, tape);
+    at = put(out, at, before);
+    put(out, at, SLOTS_NAME[kind]);
+}
+
+// <kind>_<slot>.raw, in a folder (the unit's user/audio/<kind>/, or the tape's), behind `before`.
+static void raw_name(char* out, u32 at, u32 kind, u32 slot) {
+    at = put(out, at, KIND_NAME[kind]);
+    at = put(out, at, "_");
+    at = put_digit(out, at, slot);
+    put(out, at, ".raw");
+}
+
+static void unit_raw_path(char* out, u32 kind, u32 slot) { raw_name(out, put(out, 0, UNIT_AUDIO[kind]), kind, slot); }
+
+static void tape_raw_path(char* out, int tape, u32 kind, u32 slot, const char* before = "") {
+    raw_name(out, put(out, folder_path(out, tape), before), kind, slot);
+}
+
+// ---------------------------------------------------------------- files
+
+// A whole file into a buffer, and a zero behind it. Its bytes, -1 for no file, -2 for one too large, -3 for a read
+// that failed.
+static int read_whole(const char* path, char* into, u32 room) {
+    int size = STOCK_FILE_SIZE(path);
+    if (size < 0) return -1;
+    if ((u32)size + 1u > room) return -2;
+    int handle = STOCK_OPEN(path, READ_MODE);
+    if (handle < 0) return -3;
+    int got = size ? STOCK_READ(into, 1, (u32)size, handle) : 0;
+    STOCK_CLOSE(handle);
+    if (got != size) return -3;
+    into[size] = 0;
+    return size;
+}
+
+// The end of a write through a temporary file: closed, renamed over the target, held by the target's size.
+static int land(int handle, const char* temporary, const char* target, int bytes) {
+    STOCK_CLOSE(handle);
+    if (!STOCK_RENAME(temporary, target)) { STOCK_REMOVE(temporary); return 0; }
+    if (STOCK_FILE_SIZE(target) != bytes) return 0;
+    return 1;
+}
+
+// The pieces of a tape's file, written into an open temporary file.
+struct PieceWriter {
+    int handle;
+    int bytes;
+    int operator()(const char* piece, u32 n) {
+        if (n && STOCK_WRITE(piece, 1, n, handle) != (int)n) return 0;
+        bytes += (int)n;
+        return 1;
+    }
+};
+
+static void copy_drop(Copy* c) {
+    if (c->from >= 0) STOCK_CLOSE(c->from);
+    if (c->to >= 0) STOCK_CLOSE(c->to);
+    c->from = -1;
+    c->to = -1;
+    STOCK_REMOVE(TEMP_RAW);
+}
+
+// Opens a copy. 1 when it is under way, 0 when it could not begin (no source, or a file that would not open).
+static int copy_begin(Copy* c, const char* source, const char* target, const char* target_folder) {
+    c->from = -1;
+    c->to = -1;
+    c->done = 0;
+    put(c->source, 0, source);
+    put(c->target, 0, target);
+    c->size = STOCK_FILE_SIZE(source);
+    if (c->size < 0) return 0;
+    STOCK_MAKE_FOLDERS(TEMP_FOLDER);
+    STOCK_MAKE_FOLDERS(target_folder);
+    c->from = STOCK_OPEN(source, READ_MODE);
+    if (c->from < 0) { copy_drop(c); return 0; }
+    c->to = STOCK_OPEN(TEMP_RAW, WRITE_MODE);
+    if (c->to < 0) { copy_drop(c); return 0; }
+    return 1;
+}
+
+// One chunk of a copy. 1 while it goes on, 2 when it landed, 0 when it failed (nothing of the target changed then).
+static int copy_step(Copy* c) {
+    u32 left = (u32)c->size - c->done;
+    u32 n = left < (u32)CHUNK ? left : (u32)CHUNK;
+    if (n) {
+        if (STOCK_READ(chunk, 1, n, c->from) != (int)n || STOCK_WRITE(chunk, 1, n, c->to) != (int)n) { copy_drop(c); return 0; }
+        c->done += n;
+        if (c->done < (u32)c->size) return 1;
+    }
+    STOCK_CLOSE(c->from);
+    c->from = -1;
+    if (STOCK_FILE_SIZE(c->source) != c->size) { copy_drop(c); return 0; }   // the unit wrote it in the meantime
+    int handle = c->to;
+    c->to = -1;
+    return land(handle, TEMP_RAW, c->target, c->size) ? 2 : 0;
+}
+
+// ---------------------------------------------------------------- the unit's slots
+
+// The unit's file of a kind read into unit_text, its slots found, and their samples' sizes. 1, or 0 when it could not
+// be read as eight slots.
+static int read_unit(u32 kind) {
+    int got = read_whole(UNIT_FILE[kind], unit_text, sizeof unit_text);
+    if (got < 0 || !plan::array_slots(unit_text, (u32)got, p.unit_slots)) {
+        if (!p.refused) say_text(2, 1, "save_mod_slots: %s is not read as eight slots (%d): nothing taken from it", UNIT_FILE[kind], got);
+        ++p.refused;
+        return 0;
+    }
+    p.unit_bytes = (u32)got;
+    char path[PATH_ROOM];
+    for (u32 k = 0; k < (u32)SLOTS; ++k) {
+        char type[plan::TYPE_ROOM];
+        plan::member_text(unit_text, p.unit_slots[k], "type", type);
+        if (plan::has_sample(kind, type)) {
+            unit_raw_path(path, kind, k);
+            p.unit_sizes[k] = STOCK_FILE_SIZE(path);
+        } else {
+            p.unit_sizes[k] = -1;
+        }
+    }
+    return 1;
+}
+
+static void baseline(u32 kind) {
+    if (!read_unit(kind)) { p.known[kind] = 0; return; }
+    for (u32 k = 0; k < (u32)SLOTS; ++k) {
+        p.base_hash[kind][k] = plan::hash(unit_text, p.unit_slots[k]);
+        p.base_size[kind][k] = p.unit_sizes[k];
+    }
+    p.known[kind] = 1;
+}
+
+// ---------------------------------------------------------------- taking a tape's slots
+
+static void take_next_sample();
+
+// Reads the unit's file of a kind and takes the slots that changed since the baseline.
+static void poll(u32 kind) {
+    if (p.tape < 0 || !p.known[kind]) { baseline(kind); return; }
+    if (!read_unit(kind)) return;
+    u32 mask = 0, samples = 0;
+    for (u32 k = 0; k < (u32)SLOTS; ++k) {
+        int changed = plan::hash(unit_text, p.unit_slots[k]) != p.base_hash[kind][k];
+        int sample_changed = p.unit_sizes[k] >= 0 && p.unit_sizes[k] != p.base_size[kind][k];
+        if (changed || sample_changed) {
+            mask |= 1u << k;
+            if (p.unit_sizes[k] >= 0) samples |= 1u << k;
+        }
+    }
+    if (!mask) return;
+    p.kind = kind;
+    p.mask = mask;
+    p.sample_mask = samples;
+    p.slot = 0;
+    p.work = TAKE_COPY;
+    take_next_sample();
+}
+
+static void take_write();
+
+// The next sample of the slots taken, or the tape's file when none is left.
+static void take_next_sample() {
+    char from[PATH_ROOM], to[PATH_ROOM], folder[PATH_ROOM];
+    while (p.slot < (u32)SLOTS) {
+        u32 k = p.slot;
+        if ((p.sample_mask >> k) & 1u) {
+            unit_raw_path(from, p.kind, k);
+            tape_raw_path(to, p.tape, p.kind, k);
+            folder_path(folder, p.tape);
+            if (copy_begin(&p.copy, from, to, folder)) return;   // under way: a chunk a frame from the next
+            say_text(2, 2, "save_mod_slots: the sample of %s slot %d could not be copied: the slot is not taken", KIND_NAME[p.kind], (int)k + 1);
+            p.mask &= ~(1u << k);
+        }
+        ++p.slot;
+    }
+    p.work = TAKE_WRITE;
+}
+
+static void take_frame() {
+    int step = copy_step(&p.copy);
+    if (step == 1) return;
+    if (step == 0) {
+        say_text(2, 3, "save_mod_slots: the sample of %s slot %d did not land in the tape's folder: the slot is not taken",
+                 KIND_NAME[p.kind], (int)p.slot + 1);
+        p.mask &= ~(1u << p.slot);
+    }
+    ++p.slot;
+    take_next_sample();
+}
+
+// The tape's file of the kind written anew: the slots taken from the unit's file, the others as the tape kept them.
+static void take_write() {
+    p.work = IDLE;
+    if (!p.mask) return;
+    char path[PATH_ROOM], folder[PATH_ROOM];
+    tape_slots_path(path, p.tape, p.kind);
+    Span kept_slots[SLOTS];
+    u32 kept = 0, ignored = 0;
+    int got = read_whole(path, tape_text, sizeof tape_text);
+    if (got >= 0 && plan::object_slots(tape_text, (u32)got, kept_slots, &ignored)) {
+        for (u32 k = 0; k < (u32)SLOTS; ++k) if (kept_slots[k].end) kept |= 1u << k;
+        if (ignored) say_text(2, 4, "save_mod_slots: the %s file of tape %d names %d member(s) that are no slot: left out when it is written", KIND_NAME[p.kind], p.tape + 1, (int)ignored);
+    } else if (got >= 0 || got == -2) {
+        say_text(2, 5, "save_mod_slots: the %s file of tape %d is not a JSON object of slots (%d): it is not written over", KIND_NAME[p.kind], p.tape + 1, got);
+        return;
+    }
+    folder_path(folder, p.tape);
+    STOCK_MAKE_FOLDERS(TEMP_FOLDER);
+    STOCK_MAKE_FOLDERS(folder);
+    int handle = STOCK_OPEN(TEMP_TEXT, WRITE_MODE);
+    if (handle < 0) { say(2, 6, "save_mod_slots: the temporary file could not be opened (%d)", handle); return; }
+    PieceWriter w;
+    w.handle = handle;
+    w.bytes = 0;
+    if (!plan::tape_text(unit_text, p.unit_slots, p.mask, tape_text, kept_slots, kept & ~p.mask, w)) {
+        STOCK_CLOSE(handle);
+        STOCK_REMOVE(TEMP_TEXT);
+        say_text(2, 7, "save_mod_slots: the %s file of tape %d was not written whole: it is left as it was", KIND_NAME[p.kind], p.tape + 1);
+        return;
+    }
+    if (!land(handle, TEMP_TEXT, path, w.bytes)) {
+        say_text(2, 8, "save_mod_slots: the %s file of tape %d did not land (%d bytes): it is left as it was", KIND_NAME[p.kind], p.tape + 1, w.bytes);
+        return;
+    }
+    for (u32 k = 0; k < (u32)SLOTS; ++k)
+        if ((p.mask >> k) & 1u) {
+            p.base_hash[p.kind][k] = plan::hash(unit_text, p.unit_slots[k]);
+            p.base_size[p.kind][k] = p.unit_sizes[k];
+        }
+    ++p.taken;
+    if (p.taken <= 16u) say_text(3, 9, "save_mod_slots: %s slots of tape %d written, mask 0x%02x (bit 0 slot 1)", KIND_NAME[p.kind], p.tape + 1, (int)p.mask);
+}
+
+// ---------------------------------------------------------------- a tape the unit made
+
+// The folder of a tape the unit just made held a tape that is gone: each of its files renamed old_<name>.
+static void made(int tape) {
+    char from[PATH_ROOM], to[PATH_ROOM];
+    u32 moved = 0;
+    for (u32 kind = 0; kind < (u32)KINDS; ++kind) {
+        tape_slots_path(from, tape, kind);
+        tape_slots_path(to, tape, kind, OLD);
+        if (STOCK_FILE_SIZE(from) >= 0 && STOCK_RENAME(from, to)) ++moved;
+        for (u32 k = 0; k < (u32)SLOTS; ++k) {
+            tape_raw_path(from, tape, kind, k);
+            tape_raw_path(to, tape, kind, k, OLD);
+            if (STOCK_FILE_SIZE(from) >= 0 && STOCK_RENAME(from, to)) ++moved;
+        }
+    }
+    if (moved) say(3, 10, "save_mod_slots: tape %d is a new tape or a copy: %d file(s) of its folder renamed old_", tape + 1, (int)moved);
+}
+
+#if TAPE_PLAN_RESTORE
+// ---------------------------------------------------------------- putting a tape's slots back (version 6)
+
+// On the firmware's worker: each slot of the mask put on, from the tape's file at job_path. The arg holds the kind
+// (bit 0), the slots (bits 8 to 15) and the slots whose sample is read back (bits 16 to 23).
+static void back_job(u32 arg) {
+    u32 kind = arg & 1u, mask = (arg >> 8) & 0xffu, samples = (arg >> 16) & 0xffu;
+    int put_on = 0;
+    STOCK_JSON_CTOR(job_doc, 0);
+    if (STOCK_JSON_READ_FILE(job_path, job_doc)) {
+        char key[2];
+        key[1] = 0;
+        for (u32 k = 0; k < (u32)SLOTS; ++k) {
+            if (!((mask >> k) & 1u)) continue;
+            key[0] = (char)('0' + k);
+            if (!STOCK_JSON_HAS(job_doc, key)) continue;
+            const void* sound = STOCK_JSON_GET(job_doc, key);
+            STOCK_STORE(kind)((int)k, sound);
+            STOCK_PUT(kind)((void*)(unsigned long)(RECORDS[kind] + (u32)RECORD_BYTES * k), (int)k, sound, 0);
+            if ((samples >> k) & 1u) STOCK_SAMPLE_READ(kind)((int)k);
+            ++put_on;
+        }
+    } else {
+        put_on = -1;
+    }
+    STOCK_JSON_DTOR(job_doc);
+    job_answer = put_on;
+    asm volatile("" : : : "memory");
+    job_done = 1;
+}
+
+static void back_next_sample();
+
+// The put-back of one kind: what the tape's file keeps and differs from the unit's.
+static void back_begin(u32 kind) {
+    p.back_kind = kind;
+    char path[PATH_ROOM];
+    tape_slots_path(path, p.tape, kind);
+    int got = read_whole(path, tape_text, sizeof tape_text);
+    Span tape_slots[SLOTS];
+    u32 ignored = 0;
+    p.mask = 0;
+    p.sample_mask = 0;
+    if (got == -1) return;                                // the tape keeps none of this kind: the slots stay
+    if (got < 0 || !plan::object_slots(tape_text, (u32)got, tape_slots, &ignored)) {
+        say_text(2, 11, "save_mod_slots: the %s file of tape %d is not a JSON object of slots (%d): nothing put back", KIND_NAME[kind], p.tape + 1, got);
+        return;
+    }
+    if (ignored) say_text(2, 12, "save_mod_slots: the %s file of tape %d names %d member(s) that are no slot: ignored", KIND_NAME[kind], p.tape + 1, (int)ignored);
+    if (!read_unit(kind)) return;
+    char raw[PATH_ROOM];
+    for (u32 k = 0; k < (u32)SLOTS; ++k) {
+        if (!tape_slots[k].end) continue;
+        char type[plan::TYPE_ROOM];
+        if (!plan::member_text(tape_text, tape_slots[k], "type", type)) {
+            say_text(2, 13, "save_mod_slots: %s slot %d of tape %d has no type: not put back", KIND_NAME[kind], (int)k + 1, p.tape + 1);
+            continue;
+        }
+        int sample = plan::has_sample(kind, type);
+        int tape_size = -1;
+        if (sample) {
+            tape_raw_path(raw, p.tape, kind, k);
+            tape_size = STOCK_FILE_SIZE(raw);
+            if (tape_size < 0) {
+                say_text(2, 14, "save_mod_slots: %s slot %d of tape %d has no sample in the tape's folder: not put back", KIND_NAME[kind], (int)k + 1, p.tape + 1);
+                continue;
+            }
+        }
+        if (plan::same_bytes(tape_text, tape_slots[k], unit_text, p.unit_slots[k]) && (!sample || tape_size == p.unit_sizes[k])) continue;
+        p.mask |= 1u << k;
+        if (sample) p.sample_mask |= 1u << k;
+    }
+    if (!p.mask) return;
+    put(job_path, 0, path);
+    p.slot = 0;
+    p.work = BACK_COPY;
+    back_next_sample();
+}
+
+static void back_post();
+
+static void back_next_sample() {
+    char from[PATH_ROOM], to[PATH_ROOM];
+    while (p.slot < (u32)SLOTS) {
+        u32 k = p.slot;
+        if ((p.sample_mask >> k) & 1u) {
+            tape_raw_path(from, p.tape, p.back_kind, k);
+            unit_raw_path(to, p.back_kind, k);
+            if (copy_begin(&p.copy, from, to, UNIT_AUDIO[p.back_kind])) return;
+            say_text(2, 15, "save_mod_slots: the sample of %s slot %d of tape %d could not be copied: the slot is not put back", KIND_NAME[p.back_kind], (int)k + 1, p.tape + 1);
+            p.mask &= ~(1u << k);
+            p.sample_mask &= ~(1u << k);
+        }
+        ++p.slot;
+    }
+    back_post();
+}
+
+static void back_copy_frame() {
+    int step = copy_step(&p.copy);
+    if (step == 1) return;
+    if (step == 0) {
+        say_text(2, 16, "save_mod_slots: the sample of %s slot %d of tape %d did not land in user/audio/: the slot is not put back", KIND_NAME[p.back_kind], (int)p.slot + 1, p.tape + 1);
+        p.mask &= ~(1u << p.slot);
+        p.sample_mask &= ~(1u << p.slot);
+    }
+    ++p.slot;
+    back_next_sample();
+}
+
+static void back_kind_done();
+
+static void back_post() {
+    if (!p.mask || p.worker_lost) { back_kind_done(); return; }
+    job_done = 0;
+    job_answer = 0;
+    asm volatile("" : : : "memory");
+    STOCK_POST(p.back_kind | (p.mask << 8) | (p.sample_mask << 16), 0, back_job);
+    p.wait_frames = 0;
+    p.work = BACK_WAIT;
+}
+
+static void back_wait_frame() {
+    if (!job_done) {
+        if (++p.wait_frames == (u32)JOB_FRAMES_MOST)
+            say(1, 17, "save_mod_slots: the worker has not put tape %d's slots back after %d frames: still waiting", p.tape + 1, (int)JOB_FRAMES_MOST);
+        if (p.wait_frames < (u32)JOB_FRAMES_GIVE_UP) return;
+        // The job may still run some day: it keeps job_path and job_doc, so no other job is posted from now on.
+        p.worker_lost = 1;
+        p.back_kind = 1;
+        say(1, 21, "save_mod_slots: the worker never ran tape %d's put-back: no slot is put back until the next start", p.tape + 1);
+        back_kind_done();
+        return;
+    }
+    if (job_answer < 0) say_text(2, 18, "save_mod_slots: the worker could not read the %s file of tape %d: nothing put back", KIND_NAME[p.back_kind], p.tape + 1);
+    else say_text(3, 19, "save_mod_slots: %s: %d slot(s) of tape %d put back", KIND_NAME[p.back_kind], job_answer, p.tape + 1);
+    back_kind_done();
+}
+
+static void back_kind_done() {
+    p.work = IDLE;
+    if (p.back_kind == 0) {
+        back_begin(1);
+        if (p.work != IDLE) return;
+    }
+    p.known[0] = 0;
+    p.known[1] = 0;
+    p.settle = SETTLE_FRAMES;                             // the unit's own writes of what was put on, then the baseline
+}
+#endif
+
+// ---------------------------------------------------------------- a load
+
+static void load() {
+    int now = STOCK_TAPE_NOW();
+    if (now < -1 || now >= (int)TAPES) now = -1;
+    int before = p.tape;
+    u32 was_made = p.pending_made;
+    p.pending_load = 0;
+    p.pending_made = 0;
+    p.tape = now;
+    p.known[0] = 0;
+    p.known[1] = 0;
+    if (now < 0) return;
+    if (was_made) { made(now); return; }
+#if TAPE_PLAN_RESTORE
+    if (now != before) {
+        back_begin(0);
+        if (p.work == IDLE) back_kind_done();
+        return;
+    }
+#endif
+    (void)before;
+}
+
+// ---------------------------------------------------------------- the frame
+
+static void give_up() {
+    if (p.work == TAKE_COPY
+#if TAPE_PLAN_RESTORE
+        || p.work == BACK_COPY
+#endif
+    ) copy_drop(&p.copy);
+#if TAPE_PLAN_RESTORE
+    if (p.work == BACK_COPY) p.back_again = 1;            // the put-back begun again once the disk mode closes
+#endif
+    p.work = IDLE;
+}
+
+extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsigned made_too) {
+    if (!p.started) {
+        p.started = 1;
+        p.copy.from = -1;
+        p.copy.to = -1;
+        int tape = STOCK_TAPE_NOW();
+        p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 6 : 5, p.tape + 1);
+    }
+    if (loads) {
+        p.pending_load = 1;
+        if (made_too) p.pending_made = 1;
+        if (!p.flush) p.flush = 2;                         // what changed on the tape before is taken first
+    }
+    if (now->disk) {                                      // the computer owns the disk: nothing written
+        if (p.work != IDLE
+#if TAPE_PLAN_RESTORE
+            && p.work != BACK_WAIT
+#endif
+        ) give_up();
+        return;
+    }
+    switch (p.work) {
+    case TAKE_COPY: take_frame(); return;
+    case TAKE_WRITE: take_write(); return;
+#if TAPE_PLAN_RESTORE
+    case BACK_COPY: back_copy_frame(); return;
+    case BACK_WAIT: back_wait_frame(); return;
+#endif
+    case IDLE: break;
+    }
+    if (p.pending_load) {
+        if (p.flush) {
+            u32 kind = 2u - p.flush;
+            --p.flush;
+            if (p.tape >= 0 && p.known[kind]) poll(kind);
+            return;
+        }
+        load();
+        return;
+    }
+#if TAPE_PLAN_RESTORE
+    if (p.back_again) {
+        p.back_again = 0;
+        back_begin(0);
+        if (p.work == IDLE) back_kind_done();
+        return;
+    }
+#endif
+    if (p.settle) { --p.settle; return; }
+    if (p.tape < 0) return;
+    if (!p.known[0]) { baseline(0); return; }
+    if (!p.known[1]) { baseline(1); return; }
+    if (++p.poll_frames < (u32)POLL_FRAMES) return;
+    p.poll_frames = 0;
+    p.poll_kind ^= 1u;
+    poll(p.poll_kind);
+}

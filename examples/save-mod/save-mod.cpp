@@ -1,6 +1,10 @@
-// The pack `save mod`, version 4, for OS 1.7.3+0 of the OP-1 Field: the mixer's pages 2, 3 and 4, the master effect
-// (its type, whether it is on, and a pack's effect riding it), the mixer's two memories M1 and M2, and the tape's speed,
-// kept with each tape through level 7 of the base (docs/level-7.md). It changes no place of the firmware.
+// The pack `save mod`, version 4 to 6, for OS 1.7.3+0 of the OP-1 Field: the mixer's pages 2, 3 and 4, the master
+// effect (its type, whether it is on, and a pack's effect riding it), the mixer's two memories M1 and M2, and the tape's
+// speed, kept with each tape through level 7 of the base (docs/level-7.md). It changes no place of the firmware.
+//
+// From version 5 the synth's and the drum's eight slots are kept with each tape as well, in a folder of the tape's
+// own: tape-plan.cpp does that, called from this file's frame function, and is the whole of what versions 5 and 6 add.
+// The member `save_mod` below is version 4's, unchanged.
 //
 // What it keeps, as one member of the tape's file, `save_mod`, its members in the order of their names:
 //
@@ -706,6 +710,9 @@ static void tape_keep() {
     s.held = 1;
 }
 
+// Version 5: the slots kept with each tape (tape-plan.cpp), told of a load of the tape and whether the unit made it.
+extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsigned made) OP1F_NAMED("save_mod_slots_frame");
+
 extern "C" void save_mod_frame(const Op1fFrame* now) OP1F_NAMED("save_mod_frame");
 extern "C" void save_mod_frame(const Op1fFrame* now) {
     if (now->bytes < (u32)FRAME_LEVEL_4) return;
@@ -721,4 +728,6 @@ extern "C" void save_mod_frame(const Op1fFrame* now) {
     else if (s.retype) retype_frame();
     if ((bits & (1u << OP1F_KEPT_SAVED)) && s.tape) say(3, 6, "save_mod: the values written into the tape");
     tape_keep();
+    save_mod_slots_frame(now, (bits & ((1u << OP1F_KEPT_LOADED) | (1u << OP1F_KEPT_MADE))) != 0u,
+                         (bits & (1u << OP1F_KEPT_MADE)) != 0u);
 }

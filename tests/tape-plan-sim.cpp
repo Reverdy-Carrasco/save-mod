@@ -1,0 +1,260 @@
+// examples/save-mod/tape-plan.cpp run on a computer, frame by frame, over a disk in memory (tests/mock-firmware.h).
+// Built twice by tests/run-tape-plan-tests.py: with TAPE_PLAN_RESTORE 0 (version 5) and 1 (version 6).
+//
+//   tape-plan-sim <the unit's synth slots file> <the unit's drum slots file>
+//
+// Each scenario prints "ok" or "FAIL" lines; the answer is the count of failures.
+
+#define SAVE_MOD_HOST 1
+#include "../examples/save-mod/tape-plan.cpp"
+
+#include <fstream>
+#include <sstream>
+
+static int failures = 0;
+static unsigned frame_count = 0;
+
+static void check(const std::string& what, bool ok) {
+    std::printf("%s  %s%s\n", ok ? "ok  " : "FAIL", TAPE_PLAN_RESTORE ? "[v6] " : "[v5] ", what.c_str());
+    if (!ok) ++failures;
+}
+
+static std::string slurp(const char* path) {
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+static std::string bytes(unsigned n, unsigned seed) {
+    std::string s(n, '\0');
+    unsigned x = seed * 2654435761u + 1u;
+    for (unsigned i = 0; i < n; ++i) { x = x * 1103515245u + 12345u; s[i] = (char)(x >> 16); }
+    return s;
+}
+
+static void frames(unsigned n, unsigned disk = 0, unsigned loads = 0, unsigned made = 0) {
+    for (unsigned i = 0; i < n; ++i) {
+        Op1fFrame f;
+        std::memset(&f, 0, sizeof f);
+        f.bytes = 40;
+        f.frame = ++frame_count;
+        f.disk = disk;
+        save_mod_slots_frame(&f, i == 0 ? loads : 0, i == 0 ? made : 0);
+        mock::run_jobs();                                   // the worker runs between two frames
+    }
+}
+
+// The unit's slot k of a kind, as its file holds it.
+static std::string unit_slot(unsigned kind, unsigned k) {
+    const std::string& t = mock::disk[mock::UNIT[kind]];
+    plan::Span s[8];
+    if (!plan::array_slots(t.data(), (plan::u32)t.size(), s)) return "<not eight slots>";
+    return t.substr(s[k].at, s[k].end - s[k].at);
+}
+
+// A tape's slot k of a kind, as its folder's file holds it; "" when it keeps none.
+static std::string tape_slot(int tape, unsigned kind, unsigned k) {
+    std::string path = "user/pf/save-mod-tape-" + std::to_string(tape + 1) + "/" + (kind ? "drum" : "synth") + "_slots.json";
+    auto f = mock::disk.find(path);
+    if (f == mock::disk.end()) return "";
+    plan::Span s[8];
+    plan::u32 ignored;
+    if (!plan::object_slots(f->second.data(), (plan::u32)f->second.size(), s, &ignored)) return "<not a tape's file>";
+    return s[k].end ? f->second.substr(s[k].at, s[k].end - s[k].at) : "";
+}
+
+static unsigned tape_keys(int tape, unsigned kind) {
+    unsigned mask = 0;
+    for (unsigned k = 0; k < 8; ++k) if (!tape_slot(tape, kind, k).empty()) mask |= 1u << k;
+    return mask;
+}
+
+// Changes the name of the unit's slot k: what a knob or a load would do to the slot's object.
+static void change_unit(unsigned kind, unsigned k, const std::string& name) {
+    std::string& t = mock::disk[mock::UNIT[kind]];
+    plan::Span s[8];
+    plan::array_slots(t.data(), (plan::u32)t.size(), s);
+    std::string slot = t.substr(s[k].at, s[k].end - s[k].at);
+    size_t at = slot.find("\"name\": \"") + 8;                // the name's opening quote
+    size_t end = plan::string_end(slot.data(), (plan::u32)at, (plan::u32)slot.size());   // the byte after its closing one
+    slot = slot.substr(0, at + 1) + name + slot.substr(end - 1);
+    t = t.substr(0, s[k].at) + slot + t.substr(s[k].end);
+}
+
+static std::string unit_raw(unsigned kind, unsigned k) {
+    return std::string("user/audio/") + (kind ? "drum/drum_" : "synth/synth_") + std::to_string(k) + ".raw";
+}
+static std::string tape_raw(int tape, unsigned kind, unsigned k, const char* before = "") {
+    return "user/pf/save-mod-tape-" + std::to_string(tape + 1) + "/" + before + (kind ? "drum_" : "synth_") + std::to_string(k) + ".raw";
+}
+
+static bool said(const char* part) {
+    for (const std::string& l : mock::lines) if (l.find(part) != std::string::npos) return true;
+    return false;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 3) return 2;
+    mock::disk[mock::UNIT[0]] = slurp(argv[1]);
+    mock::disk[mock::UNIT[1]] = slurp(argv[2]);
+    for (unsigned k = 0; k < 7; ++k) mock::disk[unit_raw(1, k)] = bytes(100000 + 1000 * k, k);   // the drum's samples
+    mock::disk[unit_raw(0, 7)] = bytes(70001, 99);                                              // synth 8 plays the sampler
+    mock::tape = 0;
+
+    // 1. A start: nothing changed, nothing written.
+    frames(200);
+    check("a start writes nothing into the tape's folder", tape_keys(0, 0) == 0 && tape_keys(0, 1) == 0);
+    check("the start's line", said("save_mod_slots: version"));
+    check("nothing of the unit's own written", mock::calls.empty());
+
+    // 2. A synth slot's object changes: the tape takes that slot alone, byte for byte.
+    change_unit(0, 3, "a knob turned");
+    frames(120);
+    check("a changed synth slot is taken", tape_keys(0, 0) == 0x08 && tape_slot(0, 0, 3) == unit_slot(0, 3));
+    check("its sample is not copied (it plays no sampler)", mock::disk.count(tape_raw(0, 0, 3)) == 0);
+
+    // 3. A drum slot of the sampler and its sample change: the sample is copied whole, over many frames.
+    change_unit(1, 2, "a drop");
+    mock::disk[unit_raw(1, 2)] = bytes(150001, 7);
+    frames(150);
+    check("a changed drum slot is taken", tape_keys(0, 1) == 0x04 && tape_slot(0, 1, 2) == unit_slot(1, 2));
+    check("its sample is copied byte for byte", mock::disk[tape_raw(0, 1, 2)] == mock::disk[unit_raw(1, 2)]);
+    check("no temporary file left", mock::disk.count("tmp/save_mod_raw.part") == 0 && mock::disk.count("tmp/save_mod_slots.part") == 0);
+    check("no file left open", mock::open_handles() == 0);
+
+    // 4. A sample alone changes (the same object, another size): the slot is taken again.
+    mock::disk[unit_raw(1, 2)] = bytes(150500, 8);
+    frames(150);
+    check("a sample that changed alone is taken", mock::disk[tape_raw(0, 1, 2)] == mock::disk[unit_raw(1, 2)]);
+
+    // 5. The synth's sampler slot.
+    change_unit(0, 7, "voices again");
+    frames(120);
+    check("the synth's sampler slot is taken with its sample",
+          tape_keys(0, 0) == 0x88 && mock::disk[tape_raw(0, 0, 7)] == mock::disk[unit_raw(0, 7)]);
+    std::string tape1_synth3 = tape_slot(0, 0, 3), tape1_synth7 = tape_slot(0, 0, 7), tape1_raw7 = mock::disk[tape_raw(0, 0, 7)];
+
+    // 6. The disk mode opens during a copy: given up, and taken once it closes.
+    change_unit(1, 5, "during the disk mode");
+    mock::disk[unit_raw(1, 5)] = bytes(300000, 5);
+    frames(32);                                             // the poll of the drum, and a few chunks
+    frames(20, 1);
+    check("the disk mode gives the copy up and leaves no temporary", mock::disk.count("tmp/save_mod_raw.part") == 0 && mock::open_handles() == 0);
+    frames(200);
+    check("taken once the disk mode closed", tape_slot(0, 1, 5) == unit_slot(1, 5) && mock::disk[tape_raw(0, 1, 5)] == mock::disk[unit_raw(1, 5)]);
+
+    // 7. A rename that fails leaves the tape's file as it was, and the slot is taken at a later poll.
+    std::string before = mock::disk["user/pf/save-mod-tape-1/synth_slots.json"];
+    change_unit(0, 1, "a failed rename");
+    mock::renames_failing = 1;
+    frames(61);
+    check("a failed write leaves the tape's file as it was", mock::disk["user/pf/save-mod-tape-1/synth_slots.json"] == before || tape_slot(0, 0, 1) == unit_slot(0, 1));
+    frames(120);
+    check("and the slot is taken later", tape_slot(0, 0, 1) == unit_slot(0, 1));
+
+    // 8. A change just before a switch of tapes is taken for the tape it was made on.
+    change_unit(0, 4, "just before the switch");
+    mock::tape = 1;
+    frames(1, 0, 1);
+    frames(200);
+    check("a change just before the switch goes to the tape before", tape_slot(0, 0, 4) == unit_slot(0, 4));
+    check("tape 2's folder is empty after the switch", tape_keys(1, 0) == 0 && tape_keys(1, 1) == 0);
+    check("tape 2 keeps nothing: the slots stay as they are", mock::calls.empty());
+
+    // 9. Changes on tape 2 go to tape 2.
+    change_unit(0, 3, "tape two's");
+    frames(120);
+    check("tape 2 takes its own change", tape_keys(1, 0) == 0x08 && tape_slot(1, 0, 3) == unit_slot(0, 3));
+    check("tape 1 keeps its own", tape_slot(0, 0, 3) == tape1_synth3);
+    change_unit(0, 7, "tape two's sample");
+    mock::disk[unit_raw(0, 7)] = bytes(60000, 77);
+    frames(120);
+
+    // 10. Back to tape 1.
+    mock::calls.clear();
+    mock::tape = 0;
+    frames(1, 0, 1);
+    frames(300);
+    if (TAPE_PLAN_RESTORE) {
+        check("tape 1's synth slot 4 put back", unit_slot(0, 3) == tape1_synth3);
+        check("tape 1's sampler slot put back with its sample", unit_slot(0, 7) == tape1_synth7 && mock::disk[unit_raw(0, 7)] == tape1_raw7);
+        bool stored = false, put = false, sample = false, other = false;
+        for (const mock::Call& c : mock::calls) {
+            if (c.kind == 0 && c.slot == 3 && c.what == "store") stored = true;
+            if (c.kind == 0 && c.slot == 3 && c.what == "put") put = true;
+            if (c.kind == 0 && c.slot == 7 && c.what == "sample") sample = true;
+            if (c.kind == 1 || (c.slot != 3 && c.slot != 7)) other = true;
+        }
+        check("the firmware's store, put and sample read called for those slots alone", stored && put && sample && !other);
+        check("the put-back is not taken again into tape 1 as a change", tape_slot(0, 0, 3) == tape1_synth3);
+    } else {
+        check("version 5 puts nothing back", mock::calls.empty() && unit_slot(0, 3) != tape1_synth3);
+    }
+    frames(200);
+    check("after the load, nothing taken into tape 2 that it did not change", tape_keys(1, 0) == 0x88);
+
+    // 11. A tape the unit makes: its folder's files renamed old_.
+    mock::disk["user/pf/save-mod-tape-3/synth_slots.json"] = "{\n\"0\": {\"type\": \"fm\"}\n}\n";
+    mock::disk[tape_raw(2, 1, 0)] = bytes(10, 1);
+    mock::calls.clear();
+    mock::tape = 2;
+    frames(1, 0, 1, 1);
+    frames(100);
+    check("a new tape's folder starts empty", tape_keys(2, 0) == 0 && mock::disk.count(tape_raw(2, 1, 0)) == 0);
+    check("what it held is renamed old_", mock::disk.count("user/pf/save-mod-tape-3/old_synth_slots.json") == 1 && mock::disk.count(tape_raw(2, 1, 0, "old_")) == 1);
+    check("a new tape puts nothing back", mock::calls.empty());
+
+    // 12. A tape's file edited by hand: members that are no slot ignored, a slot with no type not put back.
+    mock::disk["user/pf/save-mod-tape-1/synth_slots.json"] =
+        "{\"9\": {\"type\": \"fm\"}, \"x\": 1, \"2\": {\"name\": \"no type\"}, \"0\": " + unit_slot(0, 0) + "}";
+    mock::calls.clear();
+    mock::tape = 0;
+    frames(1, 0, 1);
+    frames(200);
+    if (TAPE_PLAN_RESTORE) {
+        check("members that are no slot are said and ignored", said("member(s) that are no slot"));
+        check("a slot with no type is not put back", said("has no type"));
+        bool two = false;
+        for (const mock::Call& c : mock::calls) if (c.slot == 2) two = true;
+        check("so slot 3 is left as it is", !two);
+    }
+
+    // 13. The unit's file of another form: nothing taken, and said once.
+    std::string good = mock::disk[mock::UNIT[0]];
+    mock::disk[mock::UNIT[0]] = good.substr(0, good.size() / 2);
+    frames(120);
+    check("a unit's file that is not eight slots is said", said("is not read as eight slots"));
+    mock::disk[mock::UNIT[0]] = good;
+    frames(120);
+    check("no file left open at the end", mock::open_handles() == 0);
+
+    // 14. [v6] A worker that never runs the job: given up after a minute, and the slots taken again.
+    if (TAPE_PLAN_RESTORE) {
+        mock::tape = 1;
+        frames(1, 0, 1);
+        frames(200);
+        std::string older = unit_slot(0, 3);
+        change_unit(0, 3, "for the sleeping worker");
+        frames(120);
+        mock::disk["user/pf/save-mod-tape-1/synth_slots.json"] = "{\"3\": " + older + "}\n";
+        mock::worker_asleep = true;
+        mock::tape = 0;
+        frames(1, 0, 1);
+        frames(3700);
+        check("a worker that never runs is said, and given up", said("the worker never ran"));
+        change_unit(0, 6, "after the worker was given up");
+        frames(120);
+        check("the slots are taken again after it", tape_slot(0, 0, 6) == unit_slot(0, 6));
+        mock::calls.clear();
+        mock::tape = 1;
+        frames(1, 0, 1);
+        frames(200);
+        check("and no job is posted any more", mock::jobs.size() == 1);
+    }
+
+    // The lines, for whoever reads the test's output.
+    for (const std::string& l : mock::lines) std::printf("      line %s\n", l.c_str());
+    std::printf("%d failure(s)\n", failures);
+    return failures ? 1 : 0;
+}
