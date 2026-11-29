@@ -14,9 +14,9 @@ There are two versions of the slots part. Only one of them goes into `user/pk/` 
 | File | Version | What it does with the slots |
 |---|---|---|
 | `save mod v7.pack` | 7 | Keeps each tape's sixteen slots in its folder. It writes nothing of the unit's own |
-| `save mod v10.pack` | 10 | Does the same, and **puts a tape's slots back** when that tape is loaded |
+| `save mod v11.pack` | 11 | Does the same, and **puts a tape's slots back** when that tape is loaded, a synth slot's pack engine and packs' values with it |
 
-Versions 5 and 6, tried on a unit, kept only the slots that changed while a tape was loaded, so a tape took back few of its slots. Versions 7 and 9 replace them. Version 8 put a tape's sounds on its slots but did not have the slots' engines take them: the sound list showed the tape's sounds while the slots still played the ones before. Version 9 had the worker apply them, and the unit froze once while it was played during a put-back. Version 10 has the interface apply them, as it does for the sound list.
+Versions 5 and 6, tried on a unit, kept only the slots that changed while a tape was loaded, so a tape took back few of its slots. Versions 7 and 9 replace them. Version 8 put a tape's sounds on its slots but did not have the slots' engines take them: the sound list showed the tape's sounds while the slots still played the ones before. Version 9 had the worker apply them, and the unit froze once while it was played during a put-back. Version 10 has the interface apply them, as it does for the sound list. Version 11 keeps with each synth slot the values the base keeps for its sound, the engine of a pack it rides among them, and puts the slot back through the firmware's own job of the sound list: with version 10 a slot that rode a pack's engine (`oud`, say) showed the tape's sound in the list but played the unit's dsynth.
 
 ## What it does
 
@@ -77,11 +77,18 @@ Each tape has a folder of its own, shown in the disk mode beside `synth`, `drum`
 - **A tape whose folder does not hold its sixteen slots** (the first time the pack sees it, or a folder written by version 5 or 6): once the tape is loaded, and after the put-back of what the folder holds, all sixteen slots are taken as the unit has them, with their samples. The log says `save_mod_slots: all eight synth slots kept with tape N from now on`, and the same for the drum. With samples of a few megabytes this takes some seconds, in the background.
 - **A slot changes** on the tape that is loaded: a sound loaded on it, a knob turned, a sample dropped. Once the unit has written its own file, the tape's folder takes that slot within a second or so: its sample first, then its object. 
 - **The unit makes a tape** (a new tape, or a copy): the folder of that number held a tape that is gone. Its files are renamed `old_<name>`, and the folder takes the slots as the unit has them. A copy of a tape does not carry its slots.
-- **Another tape is loaded (versions 6, 8, 9 and 10):** each slot the tape's folder keeps, and that differs from the unit's, is put back. The log names each one: `save_mod_slots: synth slot 2 of tape 3 to be put back: 'cermon'`. Its sample is copied into `user/audio/` first. Then the firmware's own worker, the thread the unit loads its sounds on, writes the slot into the unit's file, puts the sound on the slot, reads its sample back. Then the slot's engine takes the sound, through the interface's own thread, as after a load from the sound list: at once for the slot in use when the unit is on its instrument, and for another slot as soon as it is chosen. Only the slot in use is heard, so a slot not chosen yet plays the tape's sound from its first note. 
+- **Another tape is loaded (versions 6, 8, 9, 10 and 11):** each slot the tape's folder keeps, and that differs from the unit's, is put back. The log names each one: `save_mod_slots: synth slot 2 of tape 3 to be put back: 'cermon'`. Its sample is copied into `user/audio/` first. Then the firmware's own worker, the thread the unit loads its sounds on, writes the slot into the unit's file, puts the sound on the slot, reads its sample back. Then the slot's engine takes the sound, through the interface's own thread, as after a load from the sound list: at once for the slot in use when the unit is on its instrument, and for another slot as soon as it is chosen. Only the slot in use is heard, so a slot not chosen yet plays the tape's sound from its first note. 
+- **A synth slot's pack values (version 11).** The firmware keeps of a slot's sound only the members it knows. The base keeps the others in a file of its own, `user/pf/.sounds`: the engine of a pack the slot rides (`op1f_engine`) and the values of the packs' keys of level 7, each row marked with the sound's `name` and `type`. Version 11 reads that file with the unit's, and keeps a synth slot's values in front of its object in the tape's file, the way a preset saved with them holds them:
+
+  ```json
+  "1": {"op1f_engine":"oud", "adsr": [...], "name": "oud lead", "type": "dsynth", ...}
+  ```
+
+  A row whose mark is not the slot's sound is another sound's, and is not taken. A change of the values alone (another engine, the same knobs) is taken as a change of the slot. When such a tape is loaded, each synth slot that plays no sampler goes back through the firmware's own job of the sound list, the one a pick in the list posts, with the slot's object as the preset it reads (a file `tmp/smod_N.json`, taken off afterwards). The base sees the load where it watches the list: it sets the slot's ride (`engine: synth 2 rides 'oud'` in the log), its values, and tells the packs. The list's job sets the slot's `original_folder` to the folder of that file; the pack gives the slot the tape's `original_folder` back right after it. A synth sampler's slot and the drum's slots go back as in version 10: the base does not see them, and their packs' values do not follow the tape. A pack's engine that is not installed leaves the slot silent, as the base does for any sound that names it.
 - **A file edited by hand:** a member other than `"0"` to `"7"`, or one that is not an object, is ignored and said once in the log. A slot with no `type`, or a sampler slot whose sample is not in the folder, is not put back.
 - **The disk mode:** nothing is written while it is open. A copy under way is given up, its temporary file removed, and taken again once the disk mode closes.
 
-The log's lines begin with `save_mod_slots:`. At the start: `save_mod_slots: version 7, the slots kept with each tape; the unit is on tape 1` (or version 10).
+The log's lines begin with `save_mod_slots:`. At the start: `save_mod_slots: version 7, the slots kept with each tape; the unit is on tape 1` (or version 11). A put-back ends with `save_mod_slots: synth: 3 slot(s) of tape 1 put back, 2 through the sound list`.
 
 What the folders cost: up to 18 files a folder, a sampler slot's sample each (a drum kit's can be 3.5 MB), so some tens of megabytes a tape. A sample is copied 64 KiB a frame for a whole set or a put-back, 32 KiB a frame for one slot that changed. The pack keeps 192 KiB of working memory for its texts and copies.
 
@@ -93,19 +100,19 @@ Going back from version 4 to version 3 of the pack: version 3 does not read form
 
 Versions 5 to 8 keep the member `save_mod` exactly as version 4 does (form 3). Going back to version 4 leaves the tapes' folders on the disk: nothing reads them, and the slots stay as the unit has them. The folders are no longer shown in the disk mode once no pack lists them; they can be deleted in the bootloader's drive mode.
 
-What versions 6, 8, 9 and 10 write of the unit's own: `user/audio/synth/synth_N.raw` and `user/audio/drum/drum_N.raw` of the slots it puts back, through a temporary file renamed over each; and, through the firmware's own call, the slot's object in `user/synth_slots.json` or `user/drum_slots.json`. Versions 5 and 7 write neither.
+What versions 6, 8, 9, 10 and 11 write of the unit's own: `user/audio/synth/synth_N.raw` and `user/audio/drum/drum_N.raw` of the slots it puts back, through a temporary file renamed over each; and, through the firmware's own call, the slot's object in `user/synth_slots.json` or `user/drum_slots.json`. Version 11 also writes `tmp/smod_N.json`, the preset the list's job reads, and takes it off. Versions 5 and 7 write neither.
 
 ## Install
 
 Requirements: OS 1.7.3+0, open-field installed with base 30 or later, `base.pack` in `user/pk/`. Versions 5 and 6 were built against open-field 0.26 (base 44).
 
-Before version 10, copy the unit's `user/synth_slots.json`, `user/drum_slots.json` and `user/audio/` to a computer (the bootloader's drive mode shows them).
+Before version 11, copy the unit's `user/synth_slots.json`, `user/drum_slots.json` and `user/audio/` to a computer (the bootloader's drive mode shows them), and for version 11 the base's `user/pf/.sounds` too.
 
 1. Take any other `save mod` pack out of `user/pk/`: only one version at a time.
-2. Copy `save mod v7.pack` (or `save mod v10.pack`) into `user/pk/`.
-3. Eject and reboot. At start-up the log says `keeps: 'save mod' keeps 1 value(s) in tapes`, `folders: 'save mod tape 1' folder 1 of 8 ...`, `save_mod: the values of the start kept`, then `save_mod_slots: version 7, ...` (or 10).
+2. Copy `save mod v7.pack` (or `save mod v11.pack`) into `user/pk/`.
+3. Eject and reboot. At start-up the log says `keeps: 'save mod' keeps 1 value(s) in tapes`, `folders: 'save mod tape 1' folder 1 of 8 ...`, `save_mod: the values of the start kept`, then `save_mod_slots: version 7, ...` (or 11).
 
-To remove it: delete the file and reboot. To undo what version 10 put on the slots, copy the saved `user/synth_slots.json`, `user/drum_slots.json` and `user/audio/` back.
+To remove it: delete the file and reboot. To undo what version 11 put on the slots, copy the saved `user/synth_slots.json`, `user/drum_slots.json`, `user/audio/` and `user/pf/.sounds` back.
 
 If anything goes wrong, hold the Help key at start-up: the unit starts without any pack, and nothing is erased.
 
@@ -133,7 +140,7 @@ python -I tools/pack_build.py build3 --recipe examples/save-mod/recipe-a.json --
 ```
 
 ```bash
-python -I tools/pack_build.py build3 --recipe examples/save-mod/recipe.json --profile profiles/op1f-1.7.3.json --out "out/save mod v10.pack"
+python -I tools/pack_build.py build3 --recipe examples/save-mod/recipe.json --profile profiles/op1f-1.7.3.json --out "out/save mod v11.pack"
 ```
 
 The tests of the slots' part run on a computer with g++ and Python, without the unit and without open-field:
@@ -150,9 +157,11 @@ python -I tests/run-tape-plan-tests.py <synth_slots.json> <drum_slots.json>
 
 ## Status
 
+- **Version 11**: built and checked with `pack_build.py check`, 0 places of the firmware. Its texts, the reading of the base's file and its frames were tested on a computer only, over a disk in memory and a stand-in of the list's job and of the base. **It has not run on a unit yet.** `out/save mod v7.pack` is version 7 as built from the sources of version 10; the sources of version 11 build a version 7 that does the same.
+- **Version 10** ran on a unit (open-field 0.26, base 44): with the unit's own engines the slots put back played the tape's sounds; a slot whose sound rides a pack's engine showed its name but played the unit's dsynth.
 - **Version 8** ran on a unit: each tape's folder took its slots, but the slots put back were not played: the sound list showed them, the engines did not take them. Version 9 adds the engine's take, the call the unit makes after such a put.
 - **Version 9** ran on a unit: the slots put back played the tape's sounds. The unit froze once, while it was played during the put-back of a drum kit; the worker then applied the engines while the notes played.
-- **Versions 7 and 10** (all sixteen slots): built and checked with `pack_build.py check`, 0 places of the firmware. Their texts and their frames were tested on a computer only, over a disk in memory that stands in for the unit's. **Neither has run on a unit yet.**
+- **Version 7** (all sixteen slots): built and checked with `pack_build.py check`, 0 places of the firmware. Their texts and their frames were tested on a computer only, over a disk in memory that stands in for the unit's. It has not run on a unit.
 - **Version 6** ran on a unit (OS 1.7.3+0, open-field 0.26, base 44): the slots that changed were taken into the folders with their samples, and a tape's put-back ran (the firmware read a drum slot's sample back). It kept only the slots that changed on each tape, so most slots did not come back with a tape; versions 7 and 8 keep them all. One frame of its took 187 ms at a put-back, and one 672 ms as the disk mode opened.
 - **Version 4 of the pack** (member form 3): tried on a unit (OS 1.7.3+0, open-field 0.12, base 30). The tape speed, the EQ, the master effect with its values, its switch and a pack's effect riding it, the compressor, and M1 and M2 come back with each tape. Built and checked with `pack_build.py check`; the member's text, its three forms and the way the effect is put on were also tested on a computer.
 - **Version 3** (member form 2): tried on a unit. It keeps everything but the effect's switch, a pack's effect on the master and M1/M2.

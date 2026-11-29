@@ -15,7 +15,7 @@ static int failures = 0;
 static unsigned frame_count = 0;
 
 static void check(const std::string& what, bool ok) {
-    std::printf("%s  %s%s\n", ok ? "ok  " : "FAIL", TAPE_PLAN_RESTORE ? "[v10] " : "[v7] ", what.c_str());
+    std::printf("%s  %s%s\n", ok ? "ok  " : "FAIL", TAPE_PLAN_RESTORE ? "[v11] " : "[v7] ", what.c_str());
     if (!ok) ++failures;
 }
 
@@ -43,6 +43,7 @@ static void frames(unsigned n, unsigned disk = 0, unsigned loads = 0, unsigned m
         save_mod_slots_frame(&f, i == 0 ? loads : 0, i == 0 ? made : 0);
         mock::run_jobs();                                   // the worker runs between two frames
         mock::interface_runs();                             // and so does the interface
+        if (mock::sounds_due && f.frame % 30 == 0) { mock::write_sounds(); mock::sounds_due = false; }   // the base, half a second on
     }
 }
 
@@ -90,6 +91,28 @@ static std::string tape_raw(int tape, unsigned kind, unsigned k, const char* bef
     return "user/pf/save-mod-tape-" + std::to_string(tape + 1) + "/" + before + (kind ? "drum_" : "synth_") + std::to_string(k) + ".raw";
 }
 
+// Each synth slot given an original_folder, as a sound loaded from the list has one.
+static void with_folders() {
+    std::string& t = mock::disk[mock::UNIT[0]];
+    plan::Span s[8];
+    plan::array_slots(t.data(), (plan::u32)t.size(), s);
+    for (int k = 7; k >= 0; --k) t.insert(s[k].at + 1, "\"original_folder\": \"synth/made up\", ");
+}
+
+// The owner picks a preset in the sound list for synth slot k: the firmware's job, the way the list posts it.
+static void pick(unsigned k, const std::string& preset) {
+    std::string path = "synth/picked/p" + std::to_string(k) + ".json";
+    mock::disk[path] = preset;
+    mock::list_queue.push_back(std::make_pair((int)k, path));
+    mock::jobs.push_back(mock::Job{0, mock::list_job});
+}
+
+static unsigned count(const char* what, unsigned kind, unsigned slot) {
+    unsigned n = 0;
+    for (const mock::Call& c : mock::calls) if (c.what == what && c.kind == kind && c.slot == slot) ++n;
+    return n;
+}
+
 static bool said(const char* part) {
     for (const std::string& l : mock::lines) if (l.find(part) != std::string::npos) return true;
     return false;
@@ -102,6 +125,7 @@ int main(int argc, char** argv) {
     for (unsigned k = 0; k < 7; ++k) mock::disk[unit_raw(1, k)] = bytes(100000 + 1000 * k, k);   // the drum's samples
     mock::disk[unit_raw(0, 7)] = bytes(70001, 99);                                              // synth 8 plays the sampler
     mock::tape = 0;
+    with_folders();
 
     // 1. A start: the tape's folder takes all sixteen slots, with their samples, as the unit has them.
     std::string unit_before[2] = { mock::disk[mock::UNIT[0]], mock::disk[mock::UNIT[1]] };
@@ -186,18 +210,24 @@ int main(int argc, char** argv) {
     frames(1, 0, 1);
     frames(300);
     if (TAPE_PLAN_RESTORE) {
-        check("tape 1's synth slot 4 put back", unit_slot(0, 3) == tape1_synth3);
+        // The list's job writes the slot as the firmware writes its files: the same members, in its own layout.
+        check("tape 1's synth slot 4 put back", mock::members_of(unit_slot(0, 3)) == mock::members_of(tape1_synth3));
         check("tape 1's sampler slot put back with its sample", unit_slot(0, 7) == tape1_synth7 && mock::disk[unit_raw(0, 7)] == tape1_raw7);
-        bool stored = false, put = false, sample = false, other = false, applied3 = false, applied7 = false;
+        bool listed = false, folder = false, stored = false, put = false, sample = false, other = false, applied3 = false, applied7 = false;
         for (const mock::Call& c : mock::calls) {
-            if (c.kind == 0 && c.slot == 3 && c.what == "store") stored = true;
-            if (c.kind == 0 && c.slot == 3 && c.what == "put") put = true;
+            if (c.kind == 0 && c.slot == 3 && c.what == "list") listed = true;
+            if (c.kind == 0 && c.slot == 3 && c.what == "folder") folder = true;
+            if (c.kind == 0 && c.slot == 3 && (c.what == "store" || c.what == "put")) other = true;
+            if (c.kind == 0 && c.slot == 7 && c.what == "store") stored = true;
+            if (c.kind == 0 && c.slot == 7 && c.what == "put") put = true;
             if (c.kind == 0 && c.slot == 3 && c.what == "apply") applied3 = true;
             if (c.kind == 0 && c.slot == 7 && c.what == "apply") applied7 = true;
             if (c.kind == 0 && c.slot == 7 && c.what == "sample") sample = true;
             if (c.kind == 1 || (c.slot != 3 && c.slot != 7)) other = true;
         }
-        check("the firmware's store, put and sample read called for those slots alone", stored && put && sample && !other);
+        check("synth slot 4 goes through the list's job, its original_folder given back", listed && folder);
+        check("the sampler's slot through the store, put and sample read, and nothing else", stored && put && sample && !other);
+        check("the preset files of the list are taken off", mock::disk.count("tmp/smod_3.json") == 0);
         check("no engine takes a sound while the unit is on another instrument", !applied3 && !applied7);
         mock::instrument = 0;                               // the synth's mode, slot 1 current: nothing to apply there
         frames(10);
@@ -281,10 +311,95 @@ int main(int argc, char** argv) {
         frames(120);
         check("the slots are taken again after it", tape_slot(0, 0, 6) == unit_slot(0, 6));
         mock::calls.clear();
+        size_t waiting = mock::jobs.size();
         mock::tape = 1;
         frames(1, 0, 1);
         frames(200);
-        check("and no job is posted any more", mock::jobs.size() == 1);
+        check("and no job is posted any more", mock::jobs.size() == waiting && mock::list_queue.size() == 1);
+        mock::worker_asleep = false;
+        mock::jobs.clear();
+        mock::list_queue.clear();
+    }
+
+    // 15. [v11] A synth slot that rides a pack's engine: the base's values follow the tape.
+    if (TAPE_PLAN_RESTORE) {
+        // A fresh start, on tape 4, then tape 5, both new to the pack.
+        p = decltype(p)();
+        mock::calls.clear();
+        mock::rows.clear();
+        mock::write_sounds();
+        mock::tape = 3;
+        frames(400);
+        const std::string OUD = "{\"op1f_engine\": \"oud\", \"vowel_layer\": {\"a\": 3}, \"name\": \"oud lead\", \"type\": \"dsynth\", \"knobs\": [1, 2]}";
+        pick(1, OUD);
+        frames(1);
+        check("the owner's pick: the slot rides 'oud'", count("ride \"oud\"", 0, 1) == 1 && unit_slot(0, 1).find("op1f_engine") == std::string::npos);
+        frames(120);
+        std::string kept = tape_slot(3, 0, 1);
+        check("the tape keeps the values in front of the slot's object", kept.find("{\"op1f_engine\":\"oud\",\"vowel_layer\":{\"a\": 3},") == 0);
+        check("and the slot's own members behind them", kept.find(unit_slot(0, 1).substr(1)) != std::string::npos);
+
+        // The values change alone (another engine picked, the knobs as they were): the tape takes them.
+        mock::rows[1].values = "{\"op1f_engine\":\"sid\"}";
+        mock::write_sounds();
+        frames(120);
+        check("a change of the values alone is taken", tape_slot(3, 0, 1).find("\"op1f_engine\":\"sid\"") == 1);
+        mock::rows[1].values = "{\"op1f_engine\":\"oud\",\"vowel_layer\":{\"a\": 3}}";
+        mock::write_sounds();
+        frames(120);
+
+        // Values whose mark is another sound's are not taken.
+        mock::rows[2] = mock::Row{"\"another sound\"", "\"dsynth\"", "{\"op1f_engine\":\"bark\"}"};
+        mock::write_sounds();
+        change_unit(0, 2, "knob of slot 3");
+        frames(120);
+        check("values of another sound's mark are let go", tape_slot(3, 0, 2) == unit_slot(0, 2));
+        mock::rows.erase(2);
+        mock::write_sounds();
+
+        // Tape 5: it takes the slots as the unit has them; there the owner picks a plain dsynth on slot 2.
+        mock::tape = 4;
+        frames(1, 0, 1);
+        frames(400);
+        check("a new tape takes the values with the slot", tape_slot(4, 0, 1) == tape_slot(3, 0, 1));
+        mock::sounds_later = true;                        // the base's file comes half a second after the unit's
+        pick(1, "{\"name\": \"plain\", \"type\": \"dsynth\", \"knobs\": [5, 6]}");
+        frames(200);
+        check("the pick of a plain sound ends the ride", mock::rows.count(1) == 0);
+        check("tape 5 keeps the plain sound, with no value", tape_slot(4, 0, 1) == unit_slot(0, 1) && tape_slot(4, 0, 1).find("op1f_") == std::string::npos);
+
+        // Back to tape 4: slot 2 put back through the list, the base sets the ride again.
+        mock::calls.clear();
+        mock::tape = 3;
+        frames(1, 0, 1);
+        frames(300);
+        check("tape 4's slot 2 goes through the list's job", count("list", 0, 1) == 1 && count("store", 0, 1) == 0 && count("put", 0, 1) == 0);
+        check("the base rides 'oud' on it again", count("ride \"oud\"", 0, 1) == 1 && mock::rows.count(1) == 1);
+        check("the unit's file holds the sound, as the firmware keeps it", unit_slot(0, 1).find("oud lead") != std::string::npos &&
+              unit_slot(0, 1).find("op1f_") == std::string::npos);
+        check("its original_folder is the tape's, not the preset file's", unit_slot(0, 1).find("\"synth/picked\"") != std::string::npos &&
+              unit_slot(0, 1).find("\"tmp\"") == std::string::npos);
+        check("nothing else put back", mock::calls.size() == (size_t)count("list", 0, 1) + count("ride \"oud\"", 0, 1) + count("folder", 0, 1) +
+              count("store-record", 0, 1) + count("apply", 0, 1));
+        check("the line says so", said("1 through the sound list"));
+        frames(300);
+        check("the put-back is not taken again as a change", tape_slot(3, 0, 1) == tape_slot(4, 0, 0).substr(0, 0) + tape_slot(3, 0, 1) &&
+              tape_slot(3, 0, 1).find("\"op1f_engine\":\"oud\"") == 1);
+        std::string after = tape_slot(3, 0, 1);
+        frames(300);
+        check("and the tape's file stays as it was", tape_slot(3, 0, 1) == after);
+
+        // To tape 5 again: the plain sound put back through the list ends the ride.
+        mock::calls.clear();
+        mock::tape = 4;
+        frames(1, 0, 1);
+        frames(300);
+        check("tape 5's plain sound goes through the list's job", count("list", 0, 1) == 1);
+        check("and the ride ends", mock::rows.count(1) == 0 && count("ride \"oud\"", 0, 1) == 0);
+        mock::sounds_later = false;
+
+        // A preset file that does not land is said, and the slot is not put back.
+        check("no preset file of the list left", mock::disk.count("tmp/smod_1.json") == 0 && mock::open_handles() == 0);
     }
 
     // The lines, for whoever reads the test's output.

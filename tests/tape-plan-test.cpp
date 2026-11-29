@@ -8,6 +8,9 @@
 //                                                              members it ignores
 //   tape-plan-test check <file>                                prints whether it reads as the unit's file (array)
 //                                                              and as a tape's file (object)
+//   tape-plan-test values <the unit's slots file> <the base's .sounds> <out folder>
+//                                                              writes merged_<k>.json, each slot as a tape's file
+//                                                              would keep it (v11), and prints the slots with values
 
 #include "../examples/save-mod/tape-plan.h"
 
@@ -51,6 +54,33 @@ struct ToString {
 int main(int argc, char** argv) {
     if (argc < 3) return 2;
     std::string what = argv[1];
+    if (what == "values" && argc == 5) {
+        std::vector<char> t = slurp(argv[2]), v = slurp(argv[3]);
+        Span s[plan::SLOTS];
+        if (!plan::array_slots(t.data(), (u32)t.size(), s)) { std::printf("not the unit's file\n"); return 1; }
+        std::printf("values");
+        for (u32 k = 0; k < (u32)plan::SLOTS; ++k) {
+            Span values = { 0, 0 }, name, type;
+            int host = 0;
+            if (!plan::sounds_row(v.data(), (u32)v.size(), host, (int)k, &values, &name, &type) ||
+                !plan::mark_matches(t.data(), s[k], v.data(), name, type) || !plan::has_inner(v.data(), values)) {
+                values.at = 0;
+                values.end = 0;
+            }
+            ToString w;
+            if (!plan::merged(t.data(), s[k], v.data(), values, w)) return 1;
+            spill(std::string(argv[4]) + "/merged_" + std::to_string(k) + ".json", w.out.data(), w.out.size());
+            int same = plan::merged_same(w.out.data(), Span{0, (u32)w.out.size()}, t.data(), s[k], v.data(), values);
+            u32 h = plan::merged_hash(t.data(), s[k], v.data(), values);
+            ToString again;
+            plan::merged(t.data(), s[k], v.data(), values, again);
+            Span all = { 0, (u32)again.out.size() };
+            if (!same || h != plan::hash(again.out.data(), all)) { std::printf(" mismatch%u", k); continue; }
+            if (values.end) std::printf(" %u", k);
+        }
+        std::printf("\n");
+        return 0;
+    }
     if (what == "split" && argc == 4) {
         std::vector<char> t = slurp(argv[2]);
         Span s[plan::SLOTS];

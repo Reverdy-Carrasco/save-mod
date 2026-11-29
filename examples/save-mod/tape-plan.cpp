@@ -20,6 +20,13 @@
 //     renamed old_<name>, and the folder takes the slots as the unit has them
 //   [version 6 only] another tape is loaded: each slot its folder keeps and that differs from the unit's is put back,
 //     its sample first, the way the unit itself puts a sound on a slot. The log names each slot put back
+//   [version 11] a synth slot's object in the tape's file holds in front of the unit's members the members the base
+//     keeps for that sound in user/pf/.sounds (the engine of a pack the slot rides, `op1f_engine`, and the values of
+//     the packs' keys of level 7), the way a preset saved with them holds them. A synth slot that plays no sampler is
+//     put back through the firmware's own job of the sound list, the one a pick in the list posts, with that object
+//     as the preset read: the base sees the load where it watches the list (its places L1 and L2), sets the slot's
+//     ride and its values, and tells the packs. A synth sampler's slot and the drum's slots are put back as before:
+//     the base does not see them, and their packs' values do not follow the tape
 //
 // How, all on the display thread but the put-back of version 6:
 //   every POLL_FRAMES frames, one of the unit's two files is read whole, synth and drum by turns, and each slot's
@@ -64,6 +71,17 @@
 //               hand it; the records are 52 bytes a slot from 0x080235dc (synth) and 0x0802377c (drum)
 //   0x8d4f7594  void synth_sample_read(int slot) and 0x8d4f7628 drum_sample_read: the slot's sample read back from
 //               user/audio/synth/synth_N.raw or user/audio/drum/drum_N.raw, as the unit does at its start
+//   [version 11]
+//   0x8d4eb200  void list_load_synth(int slot, const FwString* path): what a pick in the sound list does, the picked
+//               preset's path a string of the firmware's C++ library (a word, sixteen bytes of text or a pointer to
+//               it, its size, and its room, 15 for a text kept inside: FwString below); the firmware copies the path into
+//               a job of its own, which it puts at the end of the worker's queue. The job reads the file, sets the
+//               member original_folder to the file's folder, puts the sound on the slot (the base's L2), asks the
+//               interface to apply it, and writes the slot into user/synth_slots.json. A job for the slot the
+//               worker is loading at that moment makes it give up; one for another slot does not
+//   0x8c085e84  void* json_place(void* object, const char* key) and 0x8c0845b8 json_assign(void* to, const void* from):
+//               original_folder given back the tape's after the list's job, on the slot's record, then written again
+//               with synth_store, the record's document being what the job wrote
 //   0x8c0b1e4c  void ask_apply_synth(u32 slot) and 0x8c0b1e30 ask_apply_drum: the interface asked to have the slot's
 //               engine take the sound its record holds (the put changes the record's document only), as the sound
 //               list asks it after a load; 0x8c0b2530 void wake_interface(void) then wakes the interface's thread.
@@ -123,6 +141,10 @@ typedef void (*PutFn)(void* record, int slot, const void* sound, int flag);
 typedef void (*SampleReadFn)(int slot);
 typedef void (*AskApplyFn)(u32 slot);
 typedef void (*WakeFn)(void);
+struct FwString;
+typedef void (*ListLoadFn)(int slot, const FwString* path);
+typedef void* (*JsonPlaceFn)(void* value, const char* key);
+typedef u32 (*JsonAssignFn)(void* to, const void* from);
 #define STOCK_POST ((PostFn)0x8d4eb734u)
 #define STOCK_JSON_CTOR ((JsonCtorFn)0x8c085ba8u)
 #define STOCK_JSON_DTOR ((JsonDtorFn)0x8c0844e0u)
@@ -137,6 +159,9 @@ typedef void (*WakeFn)(void);
 // The interface's own apply of a slot: a request (the slot, and a flag the interface takes), then its thread woken.
 #define STOCK_ASK_APPLY(kind) ((kind) ? (AskApplyFn)0x8c0b1e30u : (AskApplyFn)0x8c0b1e4cu)
 #define STOCK_WAKE_INTERFACE ((WakeFn)0x8c0b2530u)
+#define STOCK_LIST_LOAD_SYNTH ((ListLoadFn)0x8d4eb200u)
+#define STOCK_JSON_PLACE ((JsonPlaceFn)0x8c085e84u)
+#define STOCK_JSON_ASSIGN ((JsonAssignFn)0x8c0845b8u)
 #define RD32(a) (*(volatile u32*)(a))
 #define RD8(a) (*(volatile unsigned char*)(a))
 enum : u32 {
@@ -151,13 +176,22 @@ enum : u32 {
 #endif  // SAVE_MOD_HOST
 #if TAPE_PLAN_RESTORE
 static const u32 RECORDS[2] = { 0x080235dcu, 0x0802377cu };
-enum { RECORD_BYTES = 52, JOB_FRAMES_MOST = 1200, JOB_FRAMES_GIVE_UP = 3600 };
+enum { RECORD_BYTES = 52, RECORD_DOCUMENT = 8, JOB_FRAMES_MOST = 1200, JOB_FRAMES_GIVE_UP = 3600 };
+
+// A text as the firmware's strings hold it (its C++ library's): a word the library keeps, sixteen bytes that hold a
+// text of at most 15 bytes (or, with a room of 16 or more, a pointer to it), the size, the room.
+struct FwString {
+    u32 head;
+    char text[16];
+    u32 size, room;
+};
+static_assert(sizeof(FwString) == 28, "the firmware's string is 28 bytes");
 #endif
 
 using plan::Span;
 
 enum { KINDS = 2, SLOTS = plan::SLOTS, TAPES = 8, TEXT_ROOM = 65536, CHUNK = 65536, CHUNK_SMALL = 32768,
-       POLL_FRAMES = 30, PATH_ROOM = 64, LINES_MOST = 160, NAMES_SAID = 64, SETTLE_FRAMES = 30, NAME_ROOM = 32,
+       POLL_FRAMES = 30, PATH_ROOM = 64, LINES_MOST = 160, NAMES_SAID = 64, SETTLE_FRAMES = 60, NAME_ROOM = 32,
        ALL_SLOTS = 0xff };
 
 static const char LOG_FILE[] = "op1f/save_mod_slots.cpp";   // the log shows "save_mod_slots"
@@ -172,6 +206,10 @@ static const char TEMP_FOLDER[] = "tmp/";
 static const char READ_MODE[] = "rb";
 static const char WRITE_MODE[] = "w+b";
 static const char OLD[] = "old_";
+static const char SOUNDS_PATH[] = "user/pf/.sounds";      // the base's file of the slots' values (v11)
+static const char PRESET_HEAD[] = "tmp/smod_";            // + the slot + ".json": a sound put back through the list
+static const char ORIGINAL_FOLDER[] = "original_folder";
+static_assert(sizeof PRESET_HEAD - 1 + 1 + sizeof ".json" - 1 <= 15, "the path of a preset put back is kept inside its string");
 
 // What the pack is doing, one thing at a time.
 enum Work {
@@ -215,6 +253,8 @@ static struct {
     u32 unit_bytes;
     Span unit_slots[SLOTS];
     int unit_sizes[SLOTS];
+    Span unit_values[SLOTS];                              // v11: each synth slot's values in the base's file, in `chunk`
+    u32 values_said;
     Copy copy;
     u32 taken, refused, named, no_sample_said;            // counts for the lines
     u32 check_whole;                                      // the tape's folder to be looked at: does it hold all sixteen?
@@ -226,6 +266,8 @@ static struct {
     u32 back_again;                                       // a put-back given up for the disk mode, to begin again
     u32 worker_lost;                                      // a job the worker never ran: nothing more is posted
     u32 to_apply[KINDS];                                  // slots put back whose engine has not taken them yet
+    u32 list_mask;                                        // v11: the slots put back through the list's job
+    Span back_slots[SLOTS];                               // v11: the tape's objects of the put-back, in tape_text
     u32 asked;                                            // 1 + the kind of an ask the interface has not taken yet
     u32 asked_frames, applied;
 #endif
@@ -247,10 +289,10 @@ static void say(int level, int line, const char* format, int a = 0, int b = 0, i
     op1f_log(level, LOG_FILE, line, format, a, b, c);
 }
 
-static void say_text(int level, int line, const char* format, const char* text, int a = 0, int b = 0) {
+static void say_text(int level, int line, const char* format, const char* text, int a = 0, int b = 0, int c = 0) {
     if (p.lines >= (u32)LINES_MOST) return;
     ++p.lines;
-    op1f_log(level, LOG_FILE, line, format, text, a, b);
+    op1f_log(level, LOG_FILE, line, format, text, a, b, c);
 }
 
 #if TAPE_PLAN_RESTORE
@@ -384,8 +426,33 @@ static int copy_step(Copy* c) {
 
 // ---------------------------------------------------------------- the unit's slots
 
-// The unit's file of a kind read into unit_text, its slots found, and their samples' sizes. 1, or 0 when it could not
-// be read as eight slots.
+// v11: the base's values of each synth slot that plays no sampler, from user/pf/.sounds read into `chunk`: the span
+// of the row's `values` when its mark is the sound now on the slot (unit_text), else none. The drum's slots and the
+// synth sampler's are put back the way the base does not see, so their values are not taken.
+static void read_values(u32 kind) {
+    for (u32 k = 0; k < (u32)SLOTS; ++k) { p.unit_values[k].at = 0; p.unit_values[k].end = 0; }
+    if (kind != 0 || !TAPE_PLAN_RESTORE) return;          // version 7 takes the slots as it always did
+    int got = read_whole(SOUNDS_PATH, chunk, sizeof chunk);
+    if (got < 0) {
+        if (got != -1 && p.values_said < 4u) {
+            ++p.values_said;
+            say(2, 28, "save_mod_slots: the base's file of the slots' values is not read (%d): no value of a pack taken", got);
+        }
+        return;
+    }
+    for (u32 k = 0; k < (u32)SLOTS; ++k) {
+        char type[plan::TYPE_ROOM];
+        plan::member_text(unit_text, p.unit_slots[k], "type", type);
+        if (plan::has_sample(0, type)) continue;
+        Span values, name, mark_type;
+        if (!plan::sounds_row(chunk, (u32)got, 0, (int)k, &values, &name, &mark_type)) continue;
+        if (!plan::mark_matches(unit_text, p.unit_slots[k], chunk, name, mark_type)) continue;   // another sound's: let go
+        if (plan::has_inner(chunk, values)) p.unit_values[k] = values;
+    }
+}
+
+// The unit's file of a kind read into unit_text, its slots found, their samples' sizes, and (v11) the base's values of
+// its synth slots. 1, or 0 when it could not be read as eight slots.
 static int read_unit(u32 kind) {
     int got = read_whole(UNIT_FILE[kind], unit_text, sizeof unit_text);
     if (got < 0 || !plan::array_slots(unit_text, (u32)got, p.unit_slots)) {
@@ -409,13 +476,19 @@ static int read_unit(u32 kind) {
             p.unit_sizes[k] = -1;
         }
     }
+    read_values(kind);
     return 1;
+}
+
+// A slot's hash: its object, and the base's values of it (v11), as the tape's file would hold them.
+static u32 slot_hash(u32 k) {
+    return plan::merged_hash(unit_text, p.unit_slots[k], chunk, p.unit_values[k]);
 }
 
 static void baseline(u32 kind) {
     if (!read_unit(kind)) { p.known[kind] = 0; return; }
     for (u32 k = 0; k < (u32)SLOTS; ++k) {
-        p.base_hash[kind][k] = plan::hash(unit_text, p.unit_slots[k]);
+        p.base_hash[kind][k] = slot_hash(k);
         p.base_size[kind][k] = p.unit_sizes[k];
     }
     p.known[kind] = 1;
@@ -431,7 +504,7 @@ static void poll(u32 kind) {
     if (!read_unit(kind)) return;
     u32 mask = 0, samples = 0;
     for (u32 k = 0; k < (u32)SLOTS; ++k) {
-        int changed = plan::hash(unit_text, p.unit_slots[k]) != p.base_hash[kind][k];
+        int changed = slot_hash(k) != p.base_hash[kind][k];
         int sample_changed = p.unit_sizes[k] >= 0 && p.unit_sizes[k] != p.base_size[kind][k];
         if (changed || sample_changed) {
             mask |= 1u << k;
@@ -486,6 +559,7 @@ static void take_write() {
     p.whole_taking = 0;
     if (!p.mask) return;
     char path[PATH_ROOM], folder[PATH_ROOM];
+    read_values(p.kind);                                  // v11: `chunk` held the samples' copies since the poll
     tape_slots_path(path, p.tape, p.kind);
     Span kept_slots[SLOTS];
     u32 kept = 0, ignored = 0;
@@ -505,7 +579,7 @@ static void take_write() {
     PieceWriter w;
     w.handle = handle;
     w.bytes = 0;
-    if (!plan::tape_text(unit_text, p.unit_slots, p.mask, tape_text, kept_slots, kept & ~p.mask, w)) {
+    if (!plan::tape_text(unit_text, p.unit_slots, p.mask, tape_text, kept_slots, kept & ~p.mask, w, chunk, p.unit_values)) {
         STOCK_CLOSE(handle);
         STOCK_REMOVE(TEMP_TEXT);
         say_text(2, 7, "save_mod_slots: the %s file of tape %d was not written whole: it is left as it was", KIND_NAME[p.kind], p.tape + 1);
@@ -517,7 +591,7 @@ static void take_write() {
     }
     for (u32 k = 0; k < (u32)SLOTS; ++k)
         if ((p.mask >> k) & 1u) {
-            p.base_hash[p.kind][k] = plan::hash(unit_text, p.unit_slots[k]);
+            p.base_hash[p.kind][k] = slot_hash(k);
             p.base_size[p.kind][k] = p.unit_sizes[k];
         }
     if (whole && p.mask == (u32)ALL_SLOTS)
@@ -557,7 +631,7 @@ static void take_whole(u32 kind) {
     u32 samples = 0;
     for (u32 k = 0; k < (u32)SLOTS; ++k) {
         // A baseline that differs from the unit: a slot the set fails to take is taken at the next poll.
-        p.base_hash[kind][k] = plan::hash(unit_text, p.unit_slots[k]) ^ 1u;
+        p.base_hash[kind][k] = slot_hash(k) ^ 1u;
         p.base_size[kind][k] = -2;
         if (p.unit_sizes[k] >= 0) samples |= 1u << k;
     }
@@ -597,21 +671,32 @@ static void made(int tape) {
 // ---------------------------------------------------------------- putting a tape's slots back (version 6)
 
 // On the firmware's worker: each slot of the mask put on, from the tape's file at job_path. The arg holds the kind
-// (bit 0), the slots (bits 8 to 15) and the slots whose sample is read back (bits 16 to 23).
+// (bit 0), the slots (bits 8 to 15), the slots whose sample is read back (bits 16 to 23), and (v11) the slots the
+// list's jobs put back before this one ran (bits 24 to 31): each is given back its original_folder, which the list's
+// job set to the folder of the file it read, and written again into the unit's file.
 static void back_job(u32 arg) {
-    u32 kind = arg & 1u, mask = (arg >> 8) & 0xffu, samples = (arg >> 16) & 0xffu;
+    u32 kind = arg & 1u, mask = (arg >> 8) & 0xffu, samples = (arg >> 16) & 0xffu, listed = (arg >> 24) & 0xffu;
     int put_on = 0;
     STOCK_JSON_CTOR(job_doc, 0);
     if (STOCK_JSON_READ_FILE(job_path, job_doc)) {
         char key[2];
         key[1] = 0;
         for (u32 k = 0; k < (u32)SLOTS; ++k) {
-            if (!((mask >> k) & 1u)) continue;
+            if (!(((mask | listed) >> k) & 1u)) continue;
             key[0] = (char)('0' + k);
             if (!STOCK_JSON_HAS(job_doc, key)) continue;
             const void* sound = STOCK_JSON_GET(job_doc, key);
-            STOCK_STORE(kind)((int)k, sound);
             void* record = (void*)(unsigned long)(RECORDS[kind] + (u32)RECORD_BYTES * k);
+            if ((listed >> k) & 1u) {
+                if (STOCK_JSON_HAS(sound, ORIGINAL_FOLDER)) {
+                    void* document = (char*)record + RECORD_DOCUMENT;
+                    STOCK_JSON_ASSIGN(STOCK_JSON_PLACE(document, ORIGINAL_FOLDER), STOCK_JSON_GET(sound, ORIGINAL_FOLDER));
+                    STOCK_STORE(kind)((int)k, document);
+                }
+                ++put_on;
+                continue;
+            }
+            STOCK_STORE(kind)((int)k, sound);
             STOCK_PUT(kind)(record, (int)k, sound, 0);
             if ((samples >> k) & 1u) STOCK_SAMPLE_READ(kind)((int)k);
             ++put_on;
@@ -644,8 +729,10 @@ static void back_begin(u32 kind) {
     }
     if (ignored) say_text(2, 12, "save_mod_slots: the %s file of tape %d names %d member(s) that are no slot: ignored", KIND_NAME[kind], p.tape + 1, (int)ignored);
     if (!read_unit(kind)) return;
+    p.list_mask = 0;
     char raw[PATH_ROOM];
     for (u32 k = 0; k < (u32)SLOTS; ++k) {
+        p.back_slots[k] = tape_slots[k];
         if (!tape_slots[k].end) continue;
         char type[plan::TYPE_ROOM];
         if (!plan::member_text(tape_text, tape_slots[k], "type", type)) {
@@ -662,9 +749,11 @@ static void back_begin(u32 kind) {
                 continue;
             }
         }
-        if (plan::same_bytes(tape_text, tape_slots[k], unit_text, p.unit_slots[k]) && (!sample || tape_size == p.unit_sizes[k])) continue;
+        if (plan::merged_same(tape_text, tape_slots[k], unit_text, p.unit_slots[k], chunk, p.unit_values[k]) &&
+            (!sample || tape_size == p.unit_sizes[k])) continue;
         p.mask |= 1u << k;
         if (sample) p.sample_mask |= 1u << k;
+        else if (kind == 0) p.list_mask |= 1u << k;       // v11: through the list's job, which the base watches
         if (p.named < (u32)NAMES_SAID) {
             ++p.named;
             char name[NAME_ROOM];
@@ -712,12 +801,64 @@ static void back_copy_frame() {
 
 static void back_kind_done();
 
+// v11: tmp/smod_<slot>.json, the path of a sound put back through the list's job.
+static u32 preset_path(char* out, u32 slot) {
+    u32 at = put(out, 0, PRESET_HEAD);
+    at = put_digit(out, at, slot);
+    return put(out, at, ".json");
+}
+
+// v11: the tape's object of each slot to go through the list's job written into a file of its own, as a preset the
+// list would read; a slot whose file did not land is not put back.
+static void list_presets() {
+    char path[PATH_ROOM];
+    STOCK_MAKE_FOLDERS(TEMP_FOLDER);
+    for (u32 k = 0; k < (u32)SLOTS; ++k) {
+        if (!((p.list_mask >> k) & 1u)) continue;
+        preset_path(path, k);
+        Span s = p.back_slots[k];
+        int handle = STOCK_OPEN(TEMP_TEXT, WRITE_MODE);
+        int ok = handle >= 0 && STOCK_WRITE(tape_text + s.at, 1, s.end - s.at, handle) == (int)(s.end - s.at);
+        if (handle >= 0) {
+            if (!ok) { STOCK_CLOSE(handle); STOCK_REMOVE(TEMP_TEXT); }
+            else ok = land(handle, TEMP_TEXT, path, (int)(s.end - s.at));
+        }
+        if (!ok) {
+            say_text(2, 29, "save_mod_slots: the sound of %s slot %d of tape %d could not be written for the list: the slot is not put back", KIND_NAME[0], (int)k + 1, p.tape + 1);
+            p.list_mask &= ~(1u << k);
+            p.mask &= ~(1u << k);
+        }
+    }
+}
+
+// v11: the list's job asked for each such slot, as a pick in the list asks it, before the job of the others.
+static void list_loads() {
+    static FwString text;
+    for (u32 k = 0; k < (u32)SLOTS; ++k) {
+        if (!((p.list_mask >> k) & 1u)) continue;
+        text.head = 0;
+        u32 n = preset_path(text.text, k);
+        text.size = n;
+        text.room = 15;
+        STOCK_LIST_LOAD_SYNTH((int)k, &text);
+    }
+}
+
+static void list_presets_off() {
+    char path[PATH_ROOM];
+    for (u32 k = 0; k < (u32)SLOTS; ++k)
+        if ((p.list_mask >> k) & 1u) { preset_path(path, k); STOCK_REMOVE(path); }
+}
+
 static void back_post() {
+    if (p.back_kind == 0 && p.list_mask && !p.worker_lost) list_presets();
     if (!p.mask || p.worker_lost) { back_kind_done(); return; }
     job_done = 0;
     job_answer = 0;
     asm volatile("" : : : "memory");
-    STOCK_POST(p.back_kind | (p.mask << 8) | (p.sample_mask << 16), 0, back_job);
+    if (p.back_kind == 0) list_loads();                    // into the worker's queue first: this kind's job runs after
+    u32 others = p.mask & ~p.list_mask;
+    STOCK_POST(p.back_kind | (others << 8) | (p.sample_mask << 16) | (p.list_mask << 24), 0, back_job);
     p.wait_frames = 0;
     p.work = BACK_WAIT;
 }
@@ -734,11 +875,15 @@ static void back_wait_frame() {
         back_kind_done();
         return;
     }
+    if (p.back_kind == 0) list_presets_off();
     if (job_answer < 0) say_text(2, 18, "save_mod_slots: the worker could not read the %s file of tape %d: nothing put back", KIND_NAME[p.back_kind], p.tape + 1);
     else {
-        say_text(3, 19, "save_mod_slots: %s: %d slot(s) of tape %d put back", KIND_NAME[p.back_kind], job_answer, p.tape + 1);
+        u32 listed = 0;
+        for (u32 k = 0; k < (u32)SLOTS; ++k) listed += (p.list_mask >> k) & 1u;
+        say_text(3, 19, "save_mod_slots: %s: %d slot(s) of tape %d put back, %d through the sound list", KIND_NAME[p.back_kind], job_answer, p.tape + 1, (int)listed);
         p.to_apply[p.back_kind] |= p.mask;                // the engines take them through the interface (apply_frame)
     }
+    p.list_mask = 0;
     back_kind_done();
 }
 
@@ -756,6 +901,7 @@ static void back_kind_done() {
 // Each frame: a slot put back whose engine has not taken it, applied by the interface when the unit is on its
 // instrument and the slot is the current one. One ask at a time: the next waits for the interface's flag.
 static void apply_frame() {
+    if (p.work == BACK_WAIT) return;                      // v11: the list's jobs ask the interface themselves meanwhile
     if (p.asked) {
         u32 kind = p.asked - 1u;
         if (RD8(kind ? ASKED_DRUM : ASKED_SYNTH) == 0) { p.asked = 0; return; }
@@ -830,7 +976,7 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         p.copy.to = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 10 : 7, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 11 : 7, p.tape + 1);
         if (p.tape >= 0) p.check_whole = 1;
     }
     if (loads) {

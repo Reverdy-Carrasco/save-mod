@@ -116,13 +116,34 @@ def main():
         for text, want in arrays:
             code, out = run(exe, "check", write(text))
             check("the unit's file of another form: %r" % text[-24:], out.strip() == want, out)
-        # The pack's frames over a disk in memory, for version 7 (no put-back) and version 10.
+        # v11: each synth slot merged with the base's values of it, held against Python's reading of both files.
+        out = os.path.join(work, "values")
+        os.makedirs(out)
+        synth = os.path.join(FIXTURES, "synth_slots.json")
+        sounds = json.load(open(os.path.join(FIXTURES, "sounds.json"), "rb"))
+        code, printed = run(exe, "values", synth, os.path.join(FIXTURES, "sounds.json"), out)
+        # Rows of the synth whose mark is the slot's sound and whose values hold something: 1 and 2 (3's mark is an
+        # older sound's, 4's row is the drum's, 5's values are empty, 7's row is matched by its escaped name).
+        check("the slots with the base's values", code == 0 and printed.strip() == "values 1 2 7", printed)
+        units = json.load(open(synth, "rb"))
+        for k in range(8):
+            text = open(os.path.join(out, "merged_%d.json" % k), "rb").read().decode("utf-8")
+            got = json.loads(text, object_pairs_hook=list)
+            want_values = []
+            for row in sounds["slots"]:
+                if row["host"] == 0 and row["slot"] == k and row["name"] == units[k].get("name", "")[:47] and \
+                   row["type"] == units[k].get("type", "") and row["values"]:
+                    want_values = list(row["values"].items())
+            want = [(n, json.loads(json.dumps(v), object_pairs_hook=list)) for n, v in want_values]
+            want += json.loads(json.dumps(units[k]), object_pairs_hook=list)
+            check("synth slot %d merged: the values first, then the slot's members" % k, got == want, text[:160])
+        # The pack's frames over a disk in memory, for version 7 (no put-back) and version 11.
         for restore in (0, 1):
             sim = os.path.join(work, "tape-plan-sim-%d" % restore)
             built = subprocess.run(["g++", "-std=gnu++11", "-O1", "-Wall", "-Wno-unused-function", "-Werror",
                                     "-DTAPE_PLAN_RESTORE=%d" % restore, "-o", sim, os.path.join(HERE, "tape-plan-sim.cpp")],
                                    capture_output=True, text=True)
-            check("the simulation of version %d builds" % (7 + 3 * restore), built.returncode == 0, built.stderr)
+            check("the simulation of version %d builds" % (11 if restore else 7), built.returncode == 0, built.stderr)
             if built.returncode:
                 continue
             for synth, drum in [(files[i][0], files[i + 1][0]) for i in range(0, len(files), 2)]:
@@ -131,7 +152,7 @@ def main():
                     if line.startswith("FAIL"):
                         failures.append(line)
                         print(line)
-                check("version %d's frames on %s" % (7 + 3 * restore, os.path.basename(os.path.dirname(synth)) or synth),
+                check("version %d's frames on %s" % (11 if restore else 7, os.path.basename(os.path.dirname(synth)) or synth),
                       done.returncode == 0, done.stdout[-300:])
     print("%d failure(s)" % len(failures))
     return 1 if failures else 0
