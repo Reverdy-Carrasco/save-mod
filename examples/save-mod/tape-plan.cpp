@@ -27,6 +27,12 @@
 //     as the preset read: the base sees the load where it watches the list (its places L1 and L2), sets the slot's
 //     ride and its values, and tells the packs. A synth sampler's slot and the drum's slots are put back as before:
 //     the base does not see them, and their packs' values do not follow the tape
+//   [version 12] the slot's engine type word (0x11904714, one word a slot) is set to dsynth (12) before the list's
+//     job is asked, so that the base's engines frame holds the ride the job's L2 sets. Without it, the base retires
+//     the ride within a few frames: the type word stays as the engine the slot had before (the firmware's factory
+//     writes it only when it runs, and the factory runs only when the interface applies the slot, which does not
+//     happen for a slot that is not the current one). The firmware's factory, once it runs, writes the same value
+//     (the file's type is "dsynth"), so the write stays consistent
 //
 // How, all on the display thread but the put-back of version 6:
 //   every POLL_FRAMES frames, one of the unit's two files is read whole, synth and drum by turns, and each slot's
@@ -171,7 +177,9 @@ enum : u32 {
     INSTRUMENT_B = 0x84d21088u,         //   applies a slot
     CURRENT_SYNTH = 0x11904704u,        // the synth's current slot, 0 to 7
     CURRENT_DRUM = 0x11904708u,         // the drum's current slot
+    TYPE_WORDS = 0x11904714u,           // v12: a word a synth slot, its engine's type; the factory sets it when it builds
 };
+enum { DSYNTH_TYPE = 12 };              // v12: the type word the firmware's factory writes for dsynth
 #endif
 #endif  // SAVE_MOD_HOST
 #if TAPE_PLAN_RESTORE
@@ -832,6 +840,13 @@ static void list_presets() {
 }
 
 // v11: the list's job asked for each such slot, as a pick in the list asks it, before the job of the others.
+// v12: the slot's engine type word written to dsynth before the list job is asked; without it, the base's engines unit
+// retires the ride set at L2 within a few frames, because the slot's type word is left as the engine before (the
+// firmware's factory sets it, and the factory does not run until the interface applies the slot, which does not happen
+// until the owner is on it). The firmware's own pick path writes it through ROOM_PICK(dsynth, slot); the list's job,
+// which we use instead to stay inside level 7, does not. The firmware's factory, once it runs, writes the same value
+// (the file's type is "dsynth" from the merge), so the write stays consistent, and no audio code reads another type
+// before the engine's voices are in place (the base's op1f_engine_built swap_in at the apply holds the synth's voices).
 static void list_loads() {
     static FwString text;
     for (u32 k = 0; k < (u32)SLOTS; ++k) {
@@ -840,6 +855,9 @@ static void list_loads() {
         u32 n = preset_path(text.text, k);
         text.size = n;
         text.room = 15;
+#ifndef SAVE_MOD_HOST
+        *(volatile u32*)(unsigned long)(TYPE_WORDS + 4u * k) = (u32)DSYNTH_TYPE;   // v12: the base's slot_type == DSYNTH check
+#endif
         STOCK_LIST_LOAD_SYNTH((int)k, &text);
     }
 }
@@ -976,7 +994,7 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         p.copy.to = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 11 : 7, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 12 : 7, p.tape + 1);
         if (p.tape >= 0) p.check_whole = 1;
     }
     if (loads) {
