@@ -1,7 +1,7 @@
 {
-  "about": "Per-tape mixer pages 2, 3 and 4, the master effect, its switch and a pack's effect riding it, the mixer's two memories M1 and M2, and the tape speed, kept with each tape as the member save_mod through level 7 of the base; and, from version 5, the synth's and the drum's eight slots, with their samples, kept in a folder of each tape's own (save mod tape 1 to 8, shown in the disk mode). Version 5 only takes the slots into the folders: it writes nothing of the unit's own. It changes no place of the firmware and needs the base.",
+  "about": "Per-tape mixer pages 2, 3 and 4, the master effect, its switch and a pack's effect riding it, the mixer's two memories M1 and M2, and the tape speed, kept with each tape as the member save_mod through level 7 of the base; and, from version 5, the synth's and the drum's eight slots, with their samples, kept in a folder of each tape's own, all sixteen from version 7 (save mod tape 1 to 8, shown in the disk mode). Versions 5 and 7 only take the slots into the folders: they write nothing of the unit's own. It changes no place of the firmware and needs the base.",
   "name": "save mod",
-  "version": 5,
+  "version": 7,
   "interface": 1,
   "build": "build_save_mod_a",
   "sources": [

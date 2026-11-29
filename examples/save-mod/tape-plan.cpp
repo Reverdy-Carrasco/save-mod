@@ -11,18 +11,21 @@
 //     synth_N.raw, drum_N.raw             the sample of a kept slot that plays the synth's sampler or the drum's
 //                                         sampler, a copy of the unit's user/audio/synth/synth_N.raw or
 //                                         user/audio/drum/drum_N.raw, N the slot from 0
+//   a tape whose folder does not hold its sixteen slots (the first time the pack sees it, a new tape, a folder of
+//     version 5's first form): once the tape is loaded, all sixteen slots are taken as the unit has them, with
+//     their samples. From then on the folder holds a whole set
 //   a slot changes on the active tape (a sound loaded, a knob turned, a sample dropped): once the unit has written
 //     its own file, the tape's folder takes that slot within a second or so (its sample first, then its object)
 //   a tape the unit makes (a new tape, or a copy): what its folder held is from a tape that is gone; each file is
-//     renamed old_<name>, and the folder starts empty
+//     renamed old_<name>, and the folder takes the slots as the unit has them
 //   [version 6 only] another tape is loaded: each slot its folder keeps and that differs from the unit's is put back,
-//     its sample first, the way the unit itself puts a sound on a slot. A slot the folder does not keep is left as
-//     it is
+//     its sample first, the way the unit itself puts a sound on a slot. The log names each slot put back
 //
 // How, all on the display thread but the put-back of version 6:
 //   every POLL_FRAMES frames, one of the unit's two files is read whole, synth and drum by turns, and each slot's
 //     object is held by a hash against what it was; each kept sample's size too. A slot that changed is taken
-//   a sample is copied 32 KiB a frame (the unit's write of a megabyte took some 312 ms in one go), into tmp/ first and
+//   a sample is copied 32 KiB a frame for a slot that changed, 64 KiB a frame for a whole set or a put-back (the
+//     unit's write of a megabyte took some 312 ms in one go), into tmp/ first and
 //     renamed over the tape's file; then the tape's file of that kind is written anew the same way, as the base writes
 //     a pack's file (module/build_r2_folders.cpp of open-field, op1f_write): a temporary file opened "w+b", written,
 //     closed, renamed over the file and held by the file's size afterwards. A step that fails takes the temporary off
@@ -129,8 +132,9 @@ enum { RECORD_BYTES = 52, JOB_FRAMES_MOST = 1200, JOB_FRAMES_GIVE_UP = 3600 };
 
 using plan::Span;
 
-enum { KINDS = 2, SLOTS = plan::SLOTS, TAPES = 8, TEXT_ROOM = 65536, CHUNK = 32768, POLL_FRAMES = 30,
-       PATH_ROOM = 64, LINES_MOST = 48, SETTLE_FRAMES = 30 };
+enum { KINDS = 2, SLOTS = plan::SLOTS, TAPES = 8, TEXT_ROOM = 65536, CHUNK = 65536, CHUNK_SMALL = 32768,
+       POLL_FRAMES = 30, PATH_ROOM = 64, LINES_MOST = 160, NAMES_SAID = 64, SETTLE_FRAMES = 30, NAME_ROOM = 32,
+       ALL_SLOTS = 0xff };
 
 static const char LOG_FILE[] = "op1f/save_mod_slots.cpp";   // the log shows "save_mod_slots"
 static const char* const KIND_NAME[2] = { "synth", "drum" };
@@ -161,6 +165,7 @@ struct Copy {
     int from, to;                                         // the handles, -1 when not open
     int size;
     u32 done;
+    u32 step;                                             // the bytes a frame
     char source[PATH_ROOM], target[PATH_ROOM];
 };
 
@@ -187,7 +192,10 @@ static struct {
     Span unit_slots[SLOTS];
     int unit_sizes[SLOTS];
     Copy copy;
-    u32 taken, refused;                                   // counts for the lines
+    u32 taken, refused, named;                            // counts for the lines
+    u32 check_whole;                                      // the tape's folder to be looked at: does it hold all sixteen?
+    u32 whole_kinds;                                      // kinds still to be taken whole (bit 0 synth, bit 1 drum)
+    u32 whole_taking;                                     // the work under way takes a kind whole
 #if TAPE_PLAN_RESTORE
     u32 back_kind;                                        // the kind the put-back is at
     u32 wait_frames;
@@ -217,6 +225,14 @@ static void say_text(int level, int line, const char* format, const char* text, 
     ++p.lines;
     op1f_log(level, LOG_FILE, line, format, text, a, b);
 }
+
+#if TAPE_PLAN_RESTORE
+static void say_name(int level, int line, const char* format, const char* text, int a, int b, const char* name) {
+    if (p.lines >= (u32)LINES_MOST) return;
+    ++p.lines;
+    op1f_log(level, LOG_FILE, line, format, text, a, b, name);
+}
+#endif
 
 // ---------------------------------------------------------------- paths
 
@@ -304,10 +320,11 @@ static void copy_drop(Copy* c) {
 }
 
 // Opens a copy. 1 when it is under way, 0 when it could not begin (no source, or a file that would not open).
-static int copy_begin(Copy* c, const char* source, const char* target, const char* target_folder) {
+static int copy_begin(Copy* c, const char* source, const char* target, const char* target_folder, u32 step) {
     c->from = -1;
     c->to = -1;
     c->done = 0;
+    c->step = step;
     put(c->source, 0, source);
     put(c->target, 0, target);
     c->size = STOCK_FILE_SIZE(source);
@@ -324,7 +341,7 @@ static int copy_begin(Copy* c, const char* source, const char* target, const cha
 // One chunk of a copy. 1 while it goes on, 2 when it landed, 0 when it failed (nothing of the target changed then).
 static int copy_step(Copy* c) {
     u32 left = (u32)c->size - c->done;
-    u32 n = left < (u32)CHUNK ? left : (u32)CHUNK;
+    u32 n = left < c->step ? left : c->step;
     if (n) {
         if (STOCK_READ(chunk, 1, n, c->from) != (int)n || STOCK_WRITE(chunk, 1, n, c->to) != (int)n) { copy_drop(c); return 0; }
         c->done += n;
@@ -410,7 +427,7 @@ static void take_next_sample() {
             unit_raw_path(from, p.kind, k);
             tape_raw_path(to, p.tape, p.kind, k);
             folder_path(folder, p.tape);
-            if (copy_begin(&p.copy, from, to, folder)) return;   // under way: a chunk a frame from the next
+            if (copy_begin(&p.copy, from, to, folder, p.whole_taking ? (u32)CHUNK : (u32)CHUNK_SMALL)) return;   // a chunk a frame from the next
             say_text(2, 2, "save_mod_slots: the sample of %s slot %d could not be copied: the slot is not taken", KIND_NAME[p.kind], (int)k + 1);
             p.mask &= ~(1u << k);
         }
@@ -434,6 +451,8 @@ static void take_frame() {
 // The tape's file of the kind written anew: the slots taken from the unit's file, the others as the tape kept them.
 static void take_write() {
     p.work = IDLE;
+    u32 whole = p.whole_taking;
+    p.whole_taking = 0;
     if (!p.mask) return;
     char path[PATH_ROOM], folder[PATH_ROOM];
     tape_slots_path(path, p.tape, p.kind);
@@ -470,8 +489,55 @@ static void take_write() {
             p.base_hash[p.kind][k] = plan::hash(unit_text, p.unit_slots[k]);
             p.base_size[p.kind][k] = p.unit_sizes[k];
         }
+    if (whole && p.mask == (u32)ALL_SLOTS)
+        say_text(3, 23, "save_mod_slots: all eight %s slots kept with tape %d from now on", KIND_NAME[p.kind], p.tape + 1);
     ++p.taken;
-    if (p.taken <= 16u) say_text(3, 9, "save_mod_slots: %s slots of tape %d written, mask 0x%02x (bit 0 slot 1)", KIND_NAME[p.kind], p.tape + 1, (int)p.mask);
+    if (p.taken <= 16u && !whole) say_text(3, 9, "save_mod_slots: %s slots of tape %d written, mask 0x%02x (bit 0 slot 1)", KIND_NAME[p.kind], p.tape + 1, (int)p.mask);
+}
+
+// ---------------------------------------------------------------- a whole set
+
+// The kinds the tape's folder does not hold whole (bit 0 synth, bit 1 drum): a file missing or of another form, a slot
+// missing, or a sampler slot whose sample is not there.
+static u32 missing_kinds(int tape) {
+    u32 kinds = 0;
+    char path[PATH_ROOM];
+    for (u32 kind = 0; kind < (u32)KINDS; ++kind) {
+        tape_slots_path(path, tape, kind);
+        int got = read_whole(path, tape_text, sizeof tape_text);
+        Span slots[SLOTS];
+        u32 ignored = 0;
+        if (got < 0 || !plan::object_slots(tape_text, (u32)got, slots, &ignored)) { kinds |= 1u << kind; continue; }
+        for (u32 k = 0; k < (u32)SLOTS; ++k) {
+            char type[plan::TYPE_ROOM];
+            if (!slots[k].end) { kinds |= 1u << kind; break; }
+            plan::member_text(tape_text, slots[k], "type", type);
+            if (!plan::has_sample(kind, type)) continue;
+            tape_raw_path(path, tape, kind, k);
+            if (STOCK_FILE_SIZE(path) < 0) { kinds |= 1u << kind; break; }
+        }
+    }
+    return kinds;
+}
+
+// All eight slots of a kind taken as the unit has them, with their samples.
+static void take_whole(u32 kind) {
+    if (!read_unit(kind)) return;
+    u32 samples = 0;
+    for (u32 k = 0; k < (u32)SLOTS; ++k) {
+        // A baseline that differs from the unit: a slot the set fails to take is taken at the next poll.
+        p.base_hash[kind][k] = plan::hash(unit_text, p.unit_slots[k]) ^ 1u;
+        p.base_size[kind][k] = -2;
+        if (p.unit_sizes[k] >= 0) samples |= 1u << k;
+    }
+    p.known[kind] = 1;
+    p.kind = kind;
+    p.mask = (u32)ALL_SLOTS;
+    p.sample_mask = samples;
+    p.slot = 0;
+    p.whole_taking = 1;
+    p.work = TAKE_COPY;
+    take_next_sample();
 }
 
 // ---------------------------------------------------------------- a tape the unit made
@@ -564,6 +630,12 @@ static void back_begin(u32 kind) {
         if (plan::same_bytes(tape_text, tape_slots[k], unit_text, p.unit_slots[k]) && (!sample || tape_size == p.unit_sizes[k])) continue;
         p.mask |= 1u << k;
         if (sample) p.sample_mask |= 1u << k;
+        if (p.named < (u32)NAMES_SAID) {
+            ++p.named;
+            char name[NAME_ROOM];
+            if (!plan::member_text(tape_text, tape_slots[k], "name", name, sizeof name)) put(name, 0, "?");
+            say_name(3, 22, "save_mod_slots: %s slot %d of tape %d to be put back: '%s'", KIND_NAME[kind], (int)k + 1, p.tape + 1, name);
+        }
     }
     if (!p.mask) return;
     put(job_path, 0, path);
@@ -581,7 +653,7 @@ static void back_next_sample() {
         if ((p.sample_mask >> k) & 1u) {
             tape_raw_path(from, p.tape, p.back_kind, k);
             unit_raw_path(to, p.back_kind, k);
-            if (copy_begin(&p.copy, from, to, UNIT_AUDIO[p.back_kind])) return;
+            if (copy_begin(&p.copy, from, to, UNIT_AUDIO[p.back_kind], (u32)CHUNK)) return;
             say_text(2, 15, "save_mod_slots: the sample of %s slot %d of tape %d could not be copied: the slot is not put back", KIND_NAME[p.back_kind], (int)k + 1, p.tape + 1);
             p.mask &= ~(1u << k);
             p.sample_mask &= ~(1u << k);
@@ -656,7 +728,9 @@ static void load() {
     p.tape = now;
     p.known[0] = 0;
     p.known[1] = 0;
+    p.whole_kinds = 0;                                    // a set still to take was the tape before's
     if (now < 0) return;
+    p.check_whole = 1;                                    // after the put-back, when there is one
     if (was_made) { made(now); return; }
 #if TAPE_PLAN_RESTORE
     if (now != before) {
@@ -679,6 +753,7 @@ static void give_up() {
 #if TAPE_PLAN_RESTORE
     if (p.work == BACK_COPY) p.back_again = 1;            // the put-back begun again once the disk mode closes
 #endif
+    if (p.whole_taking) { p.whole_taking = 0; p.check_whole = 1; }   // the set taken again once the disk mode closes
     p.work = IDLE;
 }
 
@@ -689,7 +764,8 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         p.copy.to = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 6 : 5, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 8 : 7, p.tape + 1);
+        if (p.tape >= 0) p.check_whole = 1;
     }
     if (loads) {
         p.pending_load = 1;
@@ -733,6 +809,17 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
 #endif
     if (p.settle) { --p.settle; return; }
     if (p.tape < 0) return;
+    if (p.check_whole) {
+        p.check_whole = 0;
+        p.whole_kinds = missing_kinds(p.tape);
+        return;
+    }
+    if (p.whole_kinds) {
+        u32 kind = (p.whole_kinds & 1u) ? 0u : 1u;
+        p.whole_kinds &= ~(1u << kind);
+        take_whole(kind);
+        return;
+    }
     if (!p.known[0]) { baseline(0); return; }
     if (!p.known[1]) { baseline(1); return; }
     if (++p.poll_frames < (u32)POLL_FRAMES) return;

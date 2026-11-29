@@ -144,8 +144,8 @@ static inline int object_slots(const char* t, u32 n, Span* slots, u32* ignored) 
 }
 
 // The text of the member `name` (a plain name, no escapes) at the top of the object at span, when it is a string of
-// at most TYPE_ROOM - 1 plain characters, into `out`. Answers 1, or 0 (and "" in out) for no such member.
-static inline int member_text(const char* t, Span s, const char* name, char* out) {
+// at most room - 1 plain characters, into `out`. Answers 1, or 0 (and "" in out) for no such member.
+static inline int member_text(const char* t, Span s, const char* name, char* out, u32 room = TYPE_ROOM) {
     out[0] = 0;
     if (s.end == 0 || t[s.at] != '{') return 0;
     u32 i = skip_space(t, s.at + 1, s.end);
@@ -164,7 +164,7 @@ static inline int member_text(const char* t, Span s, const char* name, char* out
             if (t[i] != '"') return 0;
             u32 m = 0;
             for (u32 j = i + 1; j + 1 < e; ++j) {
-                if (t[j] == '\\' || m + 1 >= (u32)TYPE_ROOM) { out[0] = 0; return 0; }
+                if (t[j] == '\\' || m + 1 >= room) { out[0] = 0; return 0; }
                 out[m++] = t[j];
             }
             out[m] = 0;
