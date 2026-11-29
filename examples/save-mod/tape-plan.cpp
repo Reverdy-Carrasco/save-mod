@@ -33,7 +33,7 @@
 //   nothing is written while the disk mode is open: a copy under way is given up and taken again later
 //   [version 6] the put-back: the samples are copied into user/audio/ the same way, then one job is posted to the
 //     firmware's worker, the thread the unit loads its sounds on, which for each slot: writes the slot's object into
-//     the unit's file, puts it on the slot, and has the slot's sample read back. Its end is waited for before
+//     the unit's file, puts it on the slot, has the slot's sample read back, and has the slot's engine take it. Its end is waited for before
 //     anything else is read
 //
 // The firmware's functions this file calls, OS 1.7.3 (none is changed: the pack has no place in the firmware):
@@ -62,6 +62,10 @@
 //               hand it; the records are 52 bytes a slot from 0x080235dc (synth) and 0x0802377c (drum)
 //   0x8d4f7594  void synth_sample_read(int slot) and 0x8d4f7628 drum_sample_read: the slot's sample read back from
 //               user/audio/synth/synth_N.raw or user/audio/drum/drum_N.raw, as the unit does at its start
+//   0x8d4f7334  void synth_apply(void* record) and 0x8d4f5608 drum_apply: the slot's engine set from the record's
+//               document, so that the slot plays what was put on it (the put changes the document only). The method
+//               beside the put in the record's table; the unit calls it after a put where a sound comes from
+//               elsewhere than the sound list, on each slot at its start, and on the slot shown after a slot change
 //
 // The module links no runtime: nothing is divided, no memory is asked for, no library is called.
 
@@ -112,6 +116,7 @@ typedef const void* (*JsonGetFn)(const void* value, const char* key);
 typedef void (*StoreFn)(int slot, const void* sound);
 typedef void (*PutFn)(void* record, int slot, const void* sound, int flag);
 typedef void (*SampleReadFn)(int slot);
+typedef void (*ApplyFn)(void* record);
 #define STOCK_POST ((PostFn)0x8d4eb734u)
 #define STOCK_JSON_CTOR ((JsonCtorFn)0x8c085ba8u)
 #define STOCK_JSON_DTOR ((JsonDtorFn)0x8c0844e0u)
@@ -123,6 +128,7 @@ typedef void (*SampleReadFn)(int slot);
 #define STOCK_STORE(kind) ((kind) ? (StoreFn)0x8d4fe0c8u : (StoreFn)0x8d4fdff4u)
 #define STOCK_PUT(kind) ((kind) ? (PutFn)0x8d4f6748u : (PutFn)0x8d4f6c3cu)
 #define STOCK_SAMPLE_READ(kind) ((kind) ? (SampleReadFn)0x8d4f7628u : (SampleReadFn)0x8d4f7594u)
+#define STOCK_APPLY(kind) ((kind) ? (ApplyFn)0x8d4f5608u : (ApplyFn)0x8d4f7334u)
 #endif
 #endif  // SAVE_MOD_HOST
 #if TAPE_PLAN_RESTORE
@@ -192,7 +198,7 @@ static struct {
     Span unit_slots[SLOTS];
     int unit_sizes[SLOTS];
     Copy copy;
-    u32 taken, refused, named;                            // counts for the lines
+    u32 taken, refused, named, no_sample_said;            // counts for the lines
     u32 check_whole;                                      // the tape's folder to be looked at: does it hold all sixteen?
     u32 whole_kinds;                                      // kinds still to be taken whole (bit 0 synth, bit 1 drum)
     u32 whole_taking;                                     // the work under way takes a kind whole
@@ -374,6 +380,10 @@ static int read_unit(u32 kind) {
         if (plan::has_sample(kind, type)) {
             unit_raw_path(path, kind, k);
             p.unit_sizes[k] = STOCK_FILE_SIZE(path);
+            if (p.unit_sizes[k] < 0 && p.no_sample_said < 16u) {
+                ++p.no_sample_said;
+                say_text(2, 24, "save_mod_slots: %s slot %d plays a sampler, and its sample in user/audio/ is not there (%d)", KIND_NAME[kind], (int)k + 1, p.unit_sizes[k]);
+            }
         } else {
             p.unit_sizes[k] = -1;
         }
@@ -536,6 +546,9 @@ static void take_whole(u32 kind) {
     p.sample_mask = samples;
     p.slot = 0;
     p.whole_taking = 1;
+    u32 count = 0;
+    for (u32 k = 0; k < (u32)SLOTS; ++k) count += (samples >> k) & 1u;
+    say_text(3, 25, "save_mod_slots: all eight %s slots of tape %d to be taken, %d with a sample", KIND_NAME[kind], p.tape + 1, (int)count);
     p.work = TAKE_COPY;
     take_next_sample();
 }
@@ -577,8 +590,10 @@ static void back_job(u32 arg) {
             if (!STOCK_JSON_HAS(job_doc, key)) continue;
             const void* sound = STOCK_JSON_GET(job_doc, key);
             STOCK_STORE(kind)((int)k, sound);
-            STOCK_PUT(kind)((void*)(unsigned long)(RECORDS[kind] + (u32)RECORD_BYTES * k), (int)k, sound, 0);
+            void* record = (void*)(unsigned long)(RECORDS[kind] + (u32)RECORD_BYTES * k);
+            STOCK_PUT(kind)(record, (int)k, sound, 0);
             if ((samples >> k) & 1u) STOCK_SAMPLE_READ(kind)((int)k);
+            STOCK_APPLY(kind)(record);                    // the sound the slot plays: the put alone changes its document
             ++put_on;
         }
     } else {
@@ -764,7 +779,7 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         p.copy.to = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 8 : 7, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 9 : 7, p.tape + 1);
         if (p.tape >= 0) p.check_whole = 1;
     }
     if (loads) {

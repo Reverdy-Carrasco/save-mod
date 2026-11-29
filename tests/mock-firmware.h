@@ -149,6 +149,15 @@ static void drum_put(void* record, int slot, const void*, int flag) {
 }
 static void synth_sample_read(int slot) { calls.push_back(Call{"sample", 0, (unsigned)slot}); }
 static void drum_sample_read(int slot) { calls.push_back(Call{"sample", 1, (unsigned)slot}); }
+static void apply(unsigned kind, void* record) {
+    unsigned long first = kind ? 0x0802377cul : 0x080235dcul, at = (unsigned long)record;
+    if (at < first || (at - first) % 52ul || (at - first) / 52ul > 7ul) std::printf("FAIL  apply's record\n");
+    if (calls.empty() || calls.back().what == "apply" || calls.back().kind != kind || calls.back().slot != (at - first) / 52ul)
+        std::printf("FAIL  apply not right after the slot's put or sample read\n");
+    calls.push_back(Call{"apply", kind, (unsigned)((at - first) / 52ul)});
+}
+static void synth_apply(void* record) { apply(0, record); }
+static void drum_apply(void* record) { apply(1, record); }
 }  // namespace mock
 
 #define op1f_log mock::log
@@ -170,6 +179,7 @@ static void drum_sample_read(int slot) { calls.push_back(Call{"sample", 1, (unsi
 #define STOCK_STORE(kind) ((kind) ? mock::drum_store : mock::synth_store)
 #define STOCK_PUT(kind) ((kind) ? mock::drum_put : mock::synth_put)
 #define STOCK_SAMPLE_READ(kind) ((kind) ? mock::drum_sample_read : mock::synth_sample_read)
+#define STOCK_APPLY(kind) ((kind) ? mock::drum_apply : mock::synth_apply)
 typedef void (*JobFn)(unsigned arg);
 
 #endif

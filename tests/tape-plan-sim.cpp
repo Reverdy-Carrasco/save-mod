@@ -15,7 +15,7 @@ static int failures = 0;
 static unsigned frame_count = 0;
 
 static void check(const std::string& what, bool ok) {
-    std::printf("%s  %s%s\n", ok ? "ok  " : "FAIL", TAPE_PLAN_RESTORE ? "[v8] " : "[v7] ", what.c_str());
+    std::printf("%s  %s%s\n", ok ? "ok  " : "FAIL", TAPE_PLAN_RESTORE ? "[v9] " : "[v7] ", what.c_str());
     if (!ok) ++failures;
 }
 
@@ -187,14 +187,17 @@ int main(int argc, char** argv) {
     if (TAPE_PLAN_RESTORE) {
         check("tape 1's synth slot 4 put back", unit_slot(0, 3) == tape1_synth3);
         check("tape 1's sampler slot put back with its sample", unit_slot(0, 7) == tape1_synth7 && mock::disk[unit_raw(0, 7)] == tape1_raw7);
-        bool stored = false, put = false, sample = false, other = false;
+        bool stored = false, put = false, sample = false, other = false, applied3 = false, applied7 = false;
         for (const mock::Call& c : mock::calls) {
             if (c.kind == 0 && c.slot == 3 && c.what == "store") stored = true;
             if (c.kind == 0 && c.slot == 3 && c.what == "put") put = true;
+            if (c.kind == 0 && c.slot == 3 && c.what == "apply") applied3 = true;
+            if (c.kind == 0 && c.slot == 7 && c.what == "apply") applied7 = true;
             if (c.kind == 0 && c.slot == 7 && c.what == "sample") sample = true;
             if (c.kind == 1 || (c.slot != 3 && c.slot != 7)) other = true;
         }
         check("the firmware's store, put and sample read called for those slots alone", stored && put && sample && !other);
+        check("and each slot's engine made to take it", applied3 && applied7);
         check("the put-back is not taken again into tape 1 as a change", tape_slot(0, 0, 3) == tape1_synth3);
         check("the log names each slot put back", said("synth slot 4 of tape 1 to be put back: 'made up 3'") || said("to be put back: '"));
     } else {
