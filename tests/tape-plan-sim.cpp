@@ -15,7 +15,7 @@ static int failures = 0;
 static unsigned frame_count = 0;
 
 static void check(const std::string& what, bool ok) {
-    std::printf("%s  %s%s\n", ok ? "ok  " : "FAIL", TAPE_PLAN_RESTORE ? "[v9] " : "[v7] ", what.c_str());
+    std::printf("%s  %s%s\n", ok ? "ok  " : "FAIL", TAPE_PLAN_RESTORE ? "[v10] " : "[v7] ", what.c_str());
     if (!ok) ++failures;
 }
 
@@ -42,6 +42,7 @@ static void frames(unsigned n, unsigned disk = 0, unsigned loads = 0, unsigned m
         f.disk = disk;
         save_mod_slots_frame(&f, i == 0 ? loads : 0, i == 0 ? made : 0);
         mock::run_jobs();                                   // the worker runs between two frames
+        mock::interface_runs();                             // and so does the interface
     }
 }
 
@@ -197,7 +198,26 @@ int main(int argc, char** argv) {
             if (c.kind == 1 || (c.slot != 3 && c.slot != 7)) other = true;
         }
         check("the firmware's store, put and sample read called for those slots alone", stored && put && sample && !other);
-        check("and each slot's engine made to take it", applied3 && applied7);
+        check("no engine takes a sound while the unit is on another instrument", !applied3 && !applied7);
+        mock::instrument = 0;                               // the synth's mode, slot 1 current: nothing to apply there
+        frames(10);
+        bool any = false;
+        for (const mock::Call& c : mock::calls) if (c.what == "apply") any = true;
+        check("nor on a slot that is not the current one", !any);
+        mock::current[0] = 3;                               // synth 4 chosen: its engine takes the sound put back
+        frames(10);
+        for (const mock::Call& c : mock::calls) if (c.what == "apply" && c.kind == 0 && c.slot == 3) applied3 = true;
+        check("the current slot's engine takes it through the interface", applied3);
+        mock::current[0] = 7;
+        frames(10);
+        for (const mock::Call& c : mock::calls) if (c.what == "apply" && c.kind == 0 && c.slot == 7) applied7 = true;
+        check("and another slot's once it is chosen", applied7);
+        size_t before = mock::calls.size();
+        mock::current[0] = 3;
+        frames(10);
+        check("a slot is asked once", mock::calls.size() == before);
+        mock::instrument = 2;
+        mock::current[0] = 0;
         check("the put-back is not taken again into tape 1 as a change", tape_slot(0, 0, 3) == tape1_synth3);
         check("the log names each slot put back", said("synth slot 4 of tape 1 to be put back: 'made up 3'") || said("to be put back: '"));
     } else {

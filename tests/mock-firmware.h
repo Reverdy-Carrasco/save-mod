@@ -149,15 +149,34 @@ static void drum_put(void* record, int slot, const void*, int flag) {
 }
 static void synth_sample_read(int slot) { calls.push_back(Call{"sample", 0, (unsigned)slot}); }
 static void drum_sample_read(int slot) { calls.push_back(Call{"sample", 1, (unsigned)slot}); }
-static void apply(unsigned kind, void* record) {
-    unsigned long first = kind ? 0x0802377cul : 0x080235dcul, at = (unsigned long)record;
-    if (at < first || (at - first) % 52ul || (at - first) / 52ul > 7ul) std::printf("FAIL  apply's record\n");
-    if (calls.empty() || calls.back().what == "apply" || calls.back().kind != kind || calls.back().slot != (at - first) / 52ul)
-        std::printf("FAIL  apply not right after the slot's put or sample read\n");
-    calls.push_back(Call{"apply", kind, (unsigned)((at - first) / 52ul)});
+// The interface: the instrument the unit is on, the current slots, the flags of an ask, and what it applied.
+static unsigned instrument = 2, current[2] = { 0, 0 };
+static unsigned char asked_flag[2] = { 0, 0 };
+static unsigned asked_slot = 99;
+static void ask_apply_synth(unsigned slot) { asked_slot = slot; asked_flag[0] = 1; }
+static void ask_apply_drum(unsigned slot) { asked_slot = slot; asked_flag[1] = 1; }
+// The interface's thread, run by the test between two frames: what the unit's own handler does with an ask.
+static void interface_runs() {
+    for (unsigned kind = 0; kind < 2; ++kind) {
+        if (!asked_flag[kind]) continue;
+        if (instrument == kind && asked_slot == current[kind]) calls.push_back(Call{"apply", kind, asked_slot});
+        asked_flag[kind] = 0;
+    }
 }
-static void synth_apply(void* record) { apply(0, record); }
-static void drum_apply(void* record) { apply(1, record); }
+static bool woken = false;
+static void wake_interface() { woken = true; }
+enum : unsigned long { ASKED_SYNTH = 1, ASKED_DRUM, INSTRUMENT_A, INSTRUMENT_B, CURRENT_SYNTH, CURRENT_DRUM };
+static unsigned rd(unsigned long a) {
+    switch (a) {
+    case ASKED_SYNTH: return asked_flag[0];
+    case ASKED_DRUM: return asked_flag[1];
+    case INSTRUMENT_A: case INSTRUMENT_B: return instrument;
+    case CURRENT_SYNTH: return current[0];
+    case CURRENT_DRUM: return current[1];
+    }
+    std::printf("FAIL  a word read that the stand-ins do not hold\n");
+    return 0;
+}
 }  // namespace mock
 
 #define op1f_log mock::log
@@ -179,7 +198,16 @@ static void drum_apply(void* record) { apply(1, record); }
 #define STOCK_STORE(kind) ((kind) ? mock::drum_store : mock::synth_store)
 #define STOCK_PUT(kind) ((kind) ? mock::drum_put : mock::synth_put)
 #define STOCK_SAMPLE_READ(kind) ((kind) ? mock::drum_sample_read : mock::synth_sample_read)
-#define STOCK_APPLY(kind) ((kind) ? mock::drum_apply : mock::synth_apply)
+#define STOCK_ASK_APPLY(kind) ((kind) ? mock::ask_apply_drum : mock::ask_apply_synth)
+#define STOCK_WAKE_INTERFACE mock::wake_interface
+#define RD32(a) mock::rd((unsigned long)(a))
+#define RD8(a) mock::rd((unsigned long)(a))
+using mock::ASKED_SYNTH;
+using mock::ASKED_DRUM;
+using mock::INSTRUMENT_A;
+using mock::INSTRUMENT_B;
+using mock::CURRENT_SYNTH;
+using mock::CURRENT_DRUM;
 typedef void (*JobFn)(unsigned arg);
 
 #endif

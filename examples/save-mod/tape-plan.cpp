@@ -33,7 +33,9 @@
 //   nothing is written while the disk mode is open: a copy under way is given up and taken again later
 //   [version 6] the put-back: the samples are copied into user/audio/ the same way, then one job is posted to the
 //     firmware's worker, the thread the unit loads its sounds on, which for each slot: writes the slot's object into
-//     the unit's file, puts it on the slot, has the slot's sample read back, and has the slot's engine take it. Its end is waited for before
+//     the unit's file, puts it on the slot, and has the slot's sample read back. Then each slot put back is applied
+//     by the interface's own thread once the unit is on its instrument and the slot is the current one: at once for
+//     the slot in use, later for another as soon as it is chosen Its end is waited for before
 //     anything else is read
 //
 // The firmware's functions this file calls, OS 1.7.3 (none is changed: the pack has no place in the firmware):
@@ -62,10 +64,13 @@
 //               hand it; the records are 52 bytes a slot from 0x080235dc (synth) and 0x0802377c (drum)
 //   0x8d4f7594  void synth_sample_read(int slot) and 0x8d4f7628 drum_sample_read: the slot's sample read back from
 //               user/audio/synth/synth_N.raw or user/audio/drum/drum_N.raw, as the unit does at its start
-//   0x8d4f7334  void synth_apply(void* record) and 0x8d4f5608 drum_apply: the slot's engine set from the record's
-//               document, so that the slot plays what was put on it (the put changes the document only). The method
-//               beside the put in the record's table; the unit calls it after a put where a sound comes from
-//               elsewhere than the sound list, on each slot at its start, and on the slot shown after a slot change
+//   0x8c0b1e4c  void ask_apply_synth(u32 slot) and 0x8c0b1e30 ask_apply_drum: the interface asked to have the slot's
+//               engine take the sound its record holds (the put changes the record's document only), as the sound
+//               list asks it after a load; 0x8c0b2530 void wake_interface(void) then wakes the interface's thread.
+//               The interface applies it only while the unit is on that instrument (the words 0x11902da4 and
+//               0x84d21088 both 0 for the synth, 1 for the drum) and the slot is the current one (0x11904704 synth,
+//               0x11904708 drum), with the notes held for it; otherwise it lets the ask go. So the pack asks only
+//               then, one slot at a time, and waits for the flag (0x8400dbcc synth, 0x8400dbcd drum) to go back to 0
 //
 // The module links no runtime: nothing is divided, no memory is asked for, no library is called.
 
@@ -116,7 +121,8 @@ typedef const void* (*JsonGetFn)(const void* value, const char* key);
 typedef void (*StoreFn)(int slot, const void* sound);
 typedef void (*PutFn)(void* record, int slot, const void* sound, int flag);
 typedef void (*SampleReadFn)(int slot);
-typedef void (*ApplyFn)(void* record);
+typedef void (*AskApplyFn)(u32 slot);
+typedef void (*WakeFn)(void);
 #define STOCK_POST ((PostFn)0x8d4eb734u)
 #define STOCK_JSON_CTOR ((JsonCtorFn)0x8c085ba8u)
 #define STOCK_JSON_DTOR ((JsonDtorFn)0x8c0844e0u)
@@ -128,7 +134,19 @@ typedef void (*ApplyFn)(void* record);
 #define STOCK_STORE(kind) ((kind) ? (StoreFn)0x8d4fe0c8u : (StoreFn)0x8d4fdff4u)
 #define STOCK_PUT(kind) ((kind) ? (PutFn)0x8d4f6748u : (PutFn)0x8d4f6c3cu)
 #define STOCK_SAMPLE_READ(kind) ((kind) ? (SampleReadFn)0x8d4f7628u : (SampleReadFn)0x8d4f7594u)
-#define STOCK_APPLY(kind) ((kind) ? (ApplyFn)0x8d4f5608u : (ApplyFn)0x8d4f7334u)
+// The interface's own apply of a slot: a request (the slot, and a flag the interface takes), then its thread woken.
+#define STOCK_ASK_APPLY(kind) ((kind) ? (AskApplyFn)0x8c0b1e30u : (AskApplyFn)0x8c0b1e4cu)
+#define STOCK_WAKE_INTERFACE ((WakeFn)0x8c0b2530u)
+#define RD32(a) (*(volatile u32*)(a))
+#define RD8(a) (*(volatile unsigned char*)(a))
+enum : u32 {
+    ASKED_SYNTH = 0x8400dbccu,          // the interface's flag of a synth slot's apply asked, 0 once taken
+    ASKED_DRUM = 0x8400dbcdu,           // the same for the drum
+    INSTRUMENT_A = 0x11902da4u,         // the two words the interface holds to the kind (0 synth, 1 drum) before it
+    INSTRUMENT_B = 0x84d21088u,         //   applies a slot
+    CURRENT_SYNTH = 0x11904704u,        // the synth's current slot, 0 to 7
+    CURRENT_DRUM = 0x11904708u,         // the drum's current slot
+};
 #endif
 #endif  // SAVE_MOD_HOST
 #if TAPE_PLAN_RESTORE
@@ -207,6 +225,9 @@ static struct {
     u32 wait_frames;
     u32 back_again;                                       // a put-back given up for the disk mode, to begin again
     u32 worker_lost;                                      // a job the worker never ran: nothing more is posted
+    u32 to_apply[KINDS];                                  // slots put back whose engine has not taken them yet
+    u32 asked;                                            // 1 + the kind of an ask the interface has not taken yet
+    u32 asked_frames, applied;
 #endif
 } p;
 
@@ -593,7 +614,6 @@ static void back_job(u32 arg) {
             void* record = (void*)(unsigned long)(RECORDS[kind] + (u32)RECORD_BYTES * k);
             STOCK_PUT(kind)(record, (int)k, sound, 0);
             if ((samples >> k) & 1u) STOCK_SAMPLE_READ(kind)((int)k);
-            STOCK_APPLY(kind)(record);                    // the sound the slot plays: the put alone changes its document
             ++put_on;
         }
     } else {
@@ -715,7 +735,10 @@ static void back_wait_frame() {
         return;
     }
     if (job_answer < 0) say_text(2, 18, "save_mod_slots: the worker could not read the %s file of tape %d: nothing put back", KIND_NAME[p.back_kind], p.tape + 1);
-    else say_text(3, 19, "save_mod_slots: %s: %d slot(s) of tape %d put back", KIND_NAME[p.back_kind], job_answer, p.tape + 1);
+    else {
+        say_text(3, 19, "save_mod_slots: %s: %d slot(s) of tape %d put back", KIND_NAME[p.back_kind], job_answer, p.tape + 1);
+        p.to_apply[p.back_kind] |= p.mask;                // the engines take them through the interface (apply_frame)
+    }
     back_kind_done();
 }
 
@@ -728,6 +751,34 @@ static void back_kind_done() {
     p.known[0] = 0;
     p.known[1] = 0;
     p.settle = SETTLE_FRAMES;                             // the unit's own writes of what was put on, then the baseline
+}
+
+// Each frame: a slot put back whose engine has not taken it, applied by the interface when the unit is on its
+// instrument and the slot is the current one. One ask at a time: the next waits for the interface's flag.
+static void apply_frame() {
+    if (p.asked) {
+        u32 kind = p.asked - 1u;
+        if (RD8(kind ? ASKED_DRUM : ASKED_SYNTH) == 0) { p.asked = 0; return; }
+        if (++p.asked_frames >= 120u) {                   // two seconds: the interface let it go, or is busy
+            p.asked = 0;
+            say_text(2, 26, "save_mod_slots: the interface has not taken the ask for a %s slot after 120 frames", KIND_NAME[kind]);
+        }
+        return;
+    }
+    for (u32 kind = 0; kind < (u32)KINDS; ++kind) {
+        if (!p.to_apply[kind]) continue;
+        if (RD32(INSTRUMENT_A) != kind || RD32(INSTRUMENT_B) != kind) continue;
+        u32 slot = RD32(kind ? CURRENT_DRUM : CURRENT_SYNTH);
+        if (slot >= (u32)SLOTS || !((p.to_apply[kind] >> slot) & 1u)) continue;
+        if (RD8(ASKED_SYNTH) != 0 || RD8(ASKED_DRUM) != 0) return;   // an ask of the unit's own is under way
+        p.to_apply[kind] &= ~(1u << slot);
+        STOCK_ASK_APPLY(kind)(slot);
+        STOCK_WAKE_INTERFACE();
+        p.asked = kind + 1u;
+        p.asked_frames = 0;
+        if (++p.applied <= 32u) say_text(3, 27, "save_mod_slots: %s slot %d asked of the interface: its engine takes the sound put back", KIND_NAME[kind], (int)slot + 1);
+        return;
+    }
 }
 #endif
 
@@ -779,7 +830,7 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         p.copy.to = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 9 : 7, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 10 : 7, p.tape + 1);
         if (p.tape >= 0) p.check_whole = 1;
     }
     if (loads) {
@@ -795,6 +846,9 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         ) give_up();
         return;
     }
+#if TAPE_PLAN_RESTORE
+    apply_frame();                                        // asks no file: it goes on whatever the work under way
+#endif
     switch (p.work) {
     case TAKE_COPY: take_frame(); return;
     case TAKE_WRITE: take_write(); return;

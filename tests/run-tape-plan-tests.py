@@ -116,13 +116,13 @@ def main():
         for text, want in arrays:
             code, out = run(exe, "check", write(text))
             check("the unit's file of another form: %r" % text[-24:], out.strip() == want, out)
-        # The pack's frames over a disk in memory, for version 7 (no put-back) and version 9.
+        # The pack's frames over a disk in memory, for version 7 (no put-back) and version 10.
         for restore in (0, 1):
             sim = os.path.join(work, "tape-plan-sim-%d" % restore)
             built = subprocess.run(["g++", "-std=gnu++11", "-O1", "-Wall", "-Wno-unused-function", "-Werror",
                                     "-DTAPE_PLAN_RESTORE=%d" % restore, "-o", sim, os.path.join(HERE, "tape-plan-sim.cpp")],
                                    capture_output=True, text=True)
-            check("the simulation of version %d builds" % (7 + 2 * restore), built.returncode == 0, built.stderr)
+            check("the simulation of version %d builds" % (7 + 3 * restore), built.returncode == 0, built.stderr)
             if built.returncode:
                 continue
             for synth, drum in [(files[i][0], files[i + 1][0]) for i in range(0, len(files), 2)]:
@@ -131,7 +131,7 @@ def main():
                     if line.startswith("FAIL"):
                         failures.append(line)
                         print(line)
-                check("version %d's frames on %s" % (7 + 2 * restore, os.path.basename(os.path.dirname(synth)) or synth),
+                check("version %d's frames on %s" % (7 + 3 * restore, os.path.basename(os.path.dirname(synth)) or synth),
                       done.returncode == 0, done.stdout[-300:])
     print("%d failure(s)" % len(failures))
     return 1 if failures else 0
