@@ -4,9 +4,17 @@ An [open-field](https://github.com/LaP0573/open-field) pack for the OP-1 Field (
 - the tape speed;
 - the settings of Mixer pages 2 (EQ), 3 (FX) and 4 (master compressor);
 - the master effect: which one, whether it is on, and a pack's effect riding it;
-- the mixer's two memories, M1 and M2.
+- the mixer's two memories, M1 and M2;
+- from version 5, **the synth's and the drum's eight slots**, with their samples, in a folder of each tape's own.
 
-It changes **no place of the firmware**. It uses level 7 of the base (open-field's `docs/level-7.md`), which keeps a JSON member of the pack's own in the tape's file.
+It changes **no place of the firmware**. It uses level 7 of the base (open-field's `docs/level-7.md`), which keeps a JSON member of the pack's own in the tape's file. The slots go into folders of the pack's own (level 3 of the base), which the pack writes with the firmware's own file calls.
+
+There are two versions of the slots part. Only one of them goes into `user/pk/` at a time:
+
+| File | Version | What it does with the slots |
+|---|---|---|
+| `save mod v5a.pack` | 5 | Takes each tape's slots into its folder. It writes nothing of the unit's own |
+| `save mod v5b.pack` | 6 | Does the same, and **puts a tape's slots back** when that tape is loaded |
 
 ## What it does
 
@@ -47,26 +55,60 @@ The values of `eq`, `fx`, `master` and of the memories' `params` are the same si
   - an effect name the unit does not know leaves the active effect as it is;
   - a member that has none of the three forms (a memory missing one of its three members, say) is ignored as a whole, and the tape takes the values of the start.
 
+## The slots kept with each tape (versions 5 and 6)
+
+Each tape has a folder of its own, shown in the disk mode beside `synth`, `drum`, `tapes` and `mixdown`: `save mod tape 1` to `save mod tape 8`, for tapes 1 to 8 of the tape list. On the unit's disk they are `user/pf/save-mod-tape-1/` to `user/pf/save-mod-tape-8/`. A folder holds, under the unit's own names:
+
+| File | What it holds |
+|---|---|
+| `synth_slots.json`, `drum_slots.json` | The slots the tape keeps: a JSON object whose members `"0"` to `"7"` are slots 1 to 8. Each is the slot's object as the unit wrote it in its own `user/synth_slots.json` or `user/drum_slots.json`, byte for byte |
+| `synth_N.raw`, `drum_N.raw` | The sample of a kept slot that plays the synth's sampler or the drum's sampler: a copy of the unit's `user/audio/synth/synth_N.raw` or `user/audio/drum/drum_N.raw`, N the slot from 0 |
+| `old_<name>` | What the folder held before the unit made a new tape (or a copy) under that number |
+
+```json
+{
+"3": { "adsr": [64, 16320, 0, 14784, 9216, 64, 18432, 16485], "name": "gauss bass", "type": "phase", ... },
+"7": { "name": "voices", "type": "sampler", ... }
+}
+```
+
+- **A slot changes** on the tape that is loaded: a sound loaded on it, a knob turned, a sample dropped. Once the unit has written its own file, the tape's folder takes that slot within a second or so: its sample first, then its object. A slot that never changed on a tape is not in its folder.
+- **The unit makes a tape** (a new tape, or a copy): the folder of that number held a tape that is gone. Its files are renamed `old_<name>`, and the folder starts empty. A copy of a tape does not carry its slots.
+- **Another tape is loaded (version 6 only):** each slot the tape's folder keeps, and that differs from the unit's, is put back. Its sample is copied into `user/audio/` first. Then the firmware's own worker, the thread the unit loads its sounds on, writes the slot into the unit's file, puts the sound on the slot and reads its sample back. A slot the folder does not keep stays as it is.
+- **A file edited by hand:** a member other than `"0"` to `"7"`, or one that is not an object, is ignored and said once in the log. A slot with no `type`, or a sampler slot whose sample is not in the folder, is not put back.
+- **The disk mode:** nothing is written while it is open. A copy under way is given up, its temporary file removed, and taken again once the disk mode closes.
+
+The log's lines begin with `save_mod_slots:`. At the start: `save_mod_slots: version 5, the slots kept with each tape; the unit is on tape 1` (or version 6).
+
+What the folders cost: up to 18 files a folder, about 1 MB a sampler slot. The pack keeps 160 KiB of working memory for its texts and copies.
+
 ## Backward compatibility
 
 The base writes only the member `save_mod` and never touches a member of the unit's own. Without the pack, or without open-field, the firmware reads the file as it always does and ignores `save_mod`. Once the pack is removed, the base still keeps the member with the tape.
 
 Going back from version 4 to version 3 of the pack: version 3 does not read form 3, so tapes written by version 4 then take the values of the start. Nothing is damaged, and the next save under version 3 writes form 2. Version 4 reads all three forms.
 
+Versions 5 and 6 keep the member `save_mod` exactly as version 4 does (form 3). Going back to version 4 leaves the tapes' folders on the disk: nothing reads them, and the slots stay as the unit has them. The folders are no longer shown in the disk mode once no pack lists them; they can be deleted in the bootloader's drive mode.
+
+What version 6 writes of the unit's own: `user/audio/synth/synth_N.raw` and `user/audio/drum/drum_N.raw` of the slots it puts back, through a temporary file renamed over each; and, through the firmware's own call, the slot's object in `user/synth_slots.json` or `user/drum_slots.json`. Version 5 writes neither.
+
 ## Install
 
-Requirements: OS 1.7.3+0, open-field installed with base 30 or later, `base.pack` in `user/pk/`.
+Requirements: OS 1.7.3+0, open-field installed with base 30 or later, `base.pack` in `user/pk/`. Versions 5 and 6 were built against open-field 0.26 (base 44).
 
-1. Copy `save mod.pack` into `user/pk/`.
-2. Eject and reboot. At start-up the log says `keeps: 'save mod' keeps 1 value(s) in tapes`, then `save_mod: the values of the start kept`.
+Before version 6, copy the unit's `user/synth_slots.json`, `user/drum_slots.json` and `user/audio/` to a computer (the bootloader's drive mode shows them).
 
-To remove it: delete the file and reboot.
+1. Take any other `save mod` pack out of `user/pk/`: only one version at a time.
+2. Copy `save mod v5a.pack` (or `save mod v5b.pack`) into `user/pk/`.
+3. Eject and reboot. At start-up the log says `keeps: 'save mod' keeps 1 value(s) in tapes`, `folders: 'save mod tape 1' folder 1 of 8 ...`, `save_mod: the values of the start kept`, then `save_mod_slots: version 5, ...` (or 6).
+
+To remove it: delete the file and reboot. To undo what version 6 put on the slots, copy the saved `user/synth_slots.json`, `user/drum_slots.json` and `user/audio/` back.
 
 If anything goes wrong, hold the Help key at start-up: the unit starts without any pack, and nothing is erased.
 
 ## Compatibility
 
-No place of the firmware is changed, so the pack cannot collide with another pack. Tried on a unit together with `fx train`, `lfo`, `master mod`, `sidechain` and `garden`.
+No place of the firmware is changed, so the pack cannot collide with another pack. Version 5 and 6 call functions of the firmware by their address, as version 4 already did: the list is at the top of `examples/save-mod/tape-plan.cpp`. Tried on a unit together with `fx train`, `lfo`, `master mod`, `sidechain` and `garden`.
 
 - **What it asks of the base:** `op1f_rack_at` and `op1f_rack_list`, the base's list of the packs' effects, which any pack may read.
 - **How it puts a pack's effect on the master:** through the mixer controller's word that the base stands in (its `op1f_fx_master_pick`), read as the unit holds it. The pack names no function of the base that the base does not offer. If a later base stops standing in that word, a pack's effect is no longer put back, but nothing else breaks.
@@ -84,11 +126,28 @@ cp -r <this repository>/examples/save-mod examples/
 ```
 
 ```bash
-python -I tools/pack_build.py build3 --recipe examples/save-mod/recipe.json --profile profiles/op1f-1.7.3.json --out "out/save mod.pack"
+python -I tools/pack_build.py build3 --recipe examples/save-mod/recipe-a.json --profile profiles/op1f-1.7.3.json --out "out/save mod v5a.pack"
+```
+
+```bash
+python -I tools/pack_build.py build3 --recipe examples/save-mod/recipe.json --profile profiles/op1f-1.7.3.json --out "out/save mod v5b.pack"
+```
+
+The tests of the slots' part run on a computer with g++ and Python, without the unit and without open-field:
+
+```bash
+python -I tests/run-tape-plan-tests.py
+```
+
+Given a unit's own `user/synth_slots.json` and `user/drum_slots.json` (kept outside this repository), it runs on them too:
+
+```bash
+python -I tests/run-tape-plan-tests.py <synth_slots.json> <drum_slots.json>
 ```
 
 ## Status
 
+- **Versions 5 and 6** (the slots): built and checked with `pack_build.py check`, 0 places of the firmware. Their texts and their frames were tested on a computer only, over a disk in memory that stands in for the unit's. **Neither has run on a unit.** The put-back of version 6 calls the firmware's worker and its slot functions in a way no pack has tried before.
 - **Version 4 of the pack** (member form 3): tried on a unit (OS 1.7.3+0, open-field 0.12, base 30). The tape speed, the EQ, the master effect with its values, its switch and a pack's effect riding it, the compressor, and M1 and M2 come back with each tape. Built and checked with `pack_build.py check`; the member's text, its three forms and the way the effect is put on were also tested on a computer.
 - **Version 3** (member form 2): tried on a unit. It keeps everything but the effect's switch, a pack's effect on the master and M1/M2.
 - Versions 1 and 2 are not to be used:
