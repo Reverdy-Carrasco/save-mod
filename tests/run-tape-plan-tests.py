@@ -154,6 +154,18 @@ def main():
                         print(line)
                 check("version %d's frames on %s" % (11 if restore else 7, os.path.basename(os.path.dirname(synth)) or synth),
                       done.returncode == 0, done.stdout[-300:])
+        # Version 13's disk mode part (examples/save-mod/mtp.cpp) over the stand-ins of tests/mock-mtp.h.
+        mtp = os.path.join(work, "mtp-test")
+        built = subprocess.run(["g++", "-std=gnu++11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", mtp,
+                                os.path.join(HERE, "mtp-test.cpp")], capture_output=True, text=True)
+        check("the disk mode's part of version 13 builds", built.returncode == 0, built.stderr)
+        if not built.returncode:
+            done = subprocess.run([mtp], capture_output=True, text=True)
+            for line in done.stdout.splitlines():
+                if line.startswith("FAIL"):
+                    failures.append(line)
+                    print(line)
+            check("version 13's disk mode part", done.returncode == 0, done.stdout[-300:])
     print("%d failure(s)" % len(failures))
     return 1 if failures else 0
 

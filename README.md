@@ -15,6 +15,7 @@ There are two versions of the slots part. Only one of them goes into `user/pk/` 
 |---|---|---|
 | `save mod v7.pack` | 7 | Keeps each tape's sixteen slots in its folder. It writes nothing of the unit's own |
 | `save mod v11.pack` | 11 | Does the same, and **puts a tape's slots back** when that tape is loaded, a synth slot's pack engine and packs' values with it |
+| `save mod v13.pack` | 13 | Does what version 11 does (with version 12's fix), and also **shows each tape's slot files in the tape's own folder of the disk mode**. It changes two places of the firmware and does not go with `8 tracks` |
 
 Versions 5 and 6, tried on a unit, kept only the slots that changed while a tape was loaded, so a tape took back few of its slots. Versions 7 and 9 replace them. Version 8 put a tape's sounds on its slots but did not have the slots' engines take them: the sound list showed the tape's sounds while the slots still played the ones before. Version 9 had the worker apply them, and the unit froze once while it was played during a put-back. Version 10 has the interface apply them, as it does for the sound list. Version 11 keeps with each synth slot the values the base keeps for its sound, the engine of a pack it rides among them, and puts the slot back through the firmware's own job of the sound list: with version 10 a slot that rode a pack's engine (`oud`, say) showed the tape's sound in the list but played the unit's dsynth.
 
@@ -92,6 +93,19 @@ The log's lines begin with `save_mod_slots:`. At the start: `save_mod_slots: ver
 
 What the folders cost: up to 18 files a folder, a sampler slot's sample each (a drum kit's can be 3.5 MB), so some tens of megabytes a tape. A sample is copied 64 KiB a frame for a whole set or a put-back, 32 KiB a frame for one slot that changed. The pack keeps 192 KiB of working memory for its texts and copies.
 
+## The slots in the tape's own folder of the disk mode (version 13)
+
+In the disk mode, each tape's folder under `tapes` (`tape1` to `tape8`) holds, beside the unit's `tape.json`, `readme.txt` and `track_1.wav` to `track_4.wav`, the files of that tape's folder of the pack that are on the disk, flat, under their names: `synth_slots.json`, `drum_slots.json`, `synth_0.raw` to `synth_7.raw` and `drum_0.raw` to `drum_7.raw` (at most 18; `old_` files are not shown). They are the files of `user/pf/save-mod-tape-N/`, the same as in `save mod tape N`, read and written through the firmware's own file class: a JSON file copied to the computer, changed and copied back lands in the tape's folder of the pack, and is taken the next time that tape is loaded. A name of the eighteen that the computer brings to a tape folder, when the pack's folder of that tape exists, gets its file there.
+
+This takes two places of the firmware, each an 8-byte jump to a stub of `examples/save-mod/mtp.s` (`examples/save-mod/profile.json` says which, in words and checksums):
+
+| Place | Where | What the stub does |
+|---|---|---|
+| `0x8fcaf730` | the builder of a tape's folder in the disk mode, at the test that ends its loop over the four track files | the firmware's own test; at the loop's end, adds the pack's files of that tape that are on the disk |
+| `0x8fcbbb86` | the search of a tape folder's file by its name, behind the comparison with `track_4.wav` | for one of the eighteen names, answers a file object made as the firmware makes the one of `tape.json`; otherwise the firmware's not-found |
+
+Both places are also changed by `8 tracks` (for its track files 5 to 8). The loader refuses a second pack on a place another pack holds, so version 13 and `8 tracks` are not installed together: use version 11 with `8 tracks`. Removing version 13 leaves the files on the disk; they are then shown only in `save mod tape N` again, by any other version of the pack.
+
 ## Backward compatibility
 
 The base writes only the member `save_mod` and never touches a member of the unit's own. Without the pack, or without open-field, the firmware reads the file as it always does and ignores `save_mod`. Once the pack is removed, the base still keeps the member with the tape.
@@ -118,7 +132,7 @@ If anything goes wrong, hold the Help key at start-up: the unit starts without a
 
 ## Compatibility
 
-No place of the firmware is changed, so the pack cannot collide with another pack. Versions 5 to 8 call functions of the firmware by their address, as version 4 already did: the list is at the top of `examples/save-mod/tape-plan.cpp`. Tried on a unit together with `fx train`, `lfo`, `master mod`, `sidechain` and `garden`.
+Up to version 12 no place of the firmware is changed, so the pack cannot collide with another pack. Version 13 changes two (above), which `8 tracks` changes too. Versions 5 to 8 call functions of the firmware by their address, as version 4 already did: the list is at the top of `examples/save-mod/tape-plan.cpp`. Tried on a unit together with `fx train`, `lfo`, `master mod`, `sidechain` and `garden`.
 
 - **What it asks of the base:** `op1f_rack_at` and `op1f_rack_list`, the base's list of the packs' effects, which any pack may read.
 - **How it puts a pack's effect on the master:** through the mixer controller's word that the base stands in (its `op1f_fx_master_pick`), read as the unit holds it. The pack names no function of the base that the base does not offer. If a later base stops standing in that word, a pack's effect is no longer put back, but nothing else breaks.
@@ -140,7 +154,7 @@ python -I tools/pack_build.py build3 --recipe examples/save-mod/recipe-a.json --
 ```
 
 ```bash
-python -I tools/pack_build.py build3 --recipe examples/save-mod/recipe.json --profile profiles/op1f-1.7.3.json --out "out/save mod v11.pack"
+python -I tools/pack_build.py build3 --recipe examples/save-mod/recipe.json --profile examples/save-mod/profile.json --out "out/save mod v13.pack"
 ```
 
 The tests of the slots' part run on a computer with g++ and Python, without the unit and without open-field:
@@ -157,6 +171,7 @@ python -I tests/run-tape-plan-tests.py <synth_slots.json> <drum_slots.json>
 
 ## Status
 
+- **Version 13**: built and checked with `pack_build.py check`: format 3, 2 places of the firmware, both with their sums as the OS 1.7.3+0 file has them, none of base 44's or base 49's. The disk mode's part was tested on a computer only (tests/mtp-test.cpp, over stand-ins of the firmware's calls); versions 11's tests still pass. **It has not run on a unit yet.** Built with the same Linux toolchain as `out/save mod v11.pack`, which it rebuilds byte for byte. Version 12's sources did not build (their card still said version 11); version 13 writes the card again.
 - **Version 11**: built and checked with `pack_build.py check`, 0 places of the firmware. Its texts, the reading of the base's file and its frames were tested on a computer only, over a disk in memory and a stand-in of the list's job and of the base. **It has not run on a unit yet.** `out/save mod v7.pack` is version 7 as built from the sources of version 10; the sources of version 11 build a version 7 that does the same.
 - **Version 10** ran on a unit (open-field 0.26, base 44): with the unit's own engines the slots put back played the tape's sounds; a slot whose sound rides a pack's engine showed its name but played the unit's dsynth.
 - **Version 8** ran on a unit: each tape's folder took its slots, but the slots put back were not played: the sound list showed them, the engines did not take them. Version 9 adds the engine's take, the call the unit makes after such a put.

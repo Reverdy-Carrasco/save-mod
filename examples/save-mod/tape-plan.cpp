@@ -994,7 +994,7 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         p.copy.to = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 12 : 7, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 13 : 7, p.tape + 1);
         if (p.tape >= 0) p.check_whole = 1;
     }
     if (loads) {

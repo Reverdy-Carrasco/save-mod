@@ -1,0 +1,54 @@
+{
+ "schema": 2,
+ "id": "op1f-1.7.3-save-mod",
+ "device": "OP-1 Field",
+ "firmware_version": "1.7.3+0",
+ "cpu": "bf703",
+ "about": [
+  "The two places where the pack `save mod` changes OS 1.7.3+0 of the OP-1 Field, from its version 13: the disk mode's tape folders also show the pack's files kept with each tape (mtp.cpp, mtp.s). No byte of the firmware is in this file.",
+  "It has the form of open-field's profiles/op1f-1.7.3.json. The sums come from tools/place_sum.py on the owner's own firmware file; the table, save-mod_table.s, is written from this file by tools/table_build.py.",
+  "Both places are also changed by `8 tracks` (its stubs for track files 5 to 8): the loader refuses two packs on one place, so this version and `8 tracks` are not installed together."
+ ],
+ "stock_sha256": "d134eb1ac7ad88e8370d988329cd5d7419f016005b1d269034f9cf7166fad0ec",
+ "stock_bytes": 2079016,
+ "module_base": "0x8d2e4234",
+ "reserved_bytes": 2097152,
+ "patches": [
+  {
+   "address": "0x8fcaf730",
+   "length": 8,
+   "sum": "0xa5e5801f",
+   "group": "save-mod-mtp",
+   "name": "In the function that fills a tape's folder in the disk mode: the test that ends the loop over the track files."
+  },
+  {
+   "address": "0x8fcbbb86",
+   "length": 8,
+   "sum": "0x9da09958",
+   "group": "save-mod-mtp",
+   "name": "In the disk mode's search of a tape folder's file by its name: right behind the comparison with the fourth track file's name."
+  }
+ ],
+ "image": [],
+ "tables": [
+  {
+   "file": "examples/save-mod/save-mod_table.s",
+   "part": "save mod",
+   "symbol": "op1f_boot_table",
+   "entries": [
+    {
+     "address": "0x8fcaf730",
+     "form": "jump",
+     "target": "save_mod_mtp_populate",
+     "does": "A jump to our stub, which makes the firmware's own test and, once the four track files are added, adds the pack's files of that tape that are on the disk."
+    },
+    {
+     "address": "0x8fcbbb86",
+     "form": "jump",
+     "target": "save_mod_mtp_name",
+     "does": "A jump to our stub, which, for a name that is no track file, answers a file object for the pack's eighteen names of that tape, or goes on with the firmware's not-found way out."
+    }
+   ]
+  }
+ ]
+}
