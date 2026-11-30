@@ -57,7 +57,7 @@ static std::string unit_slot(unsigned kind, unsigned k) {
 
 // A tape's slot k of a kind, as its folder's file holds it; "" when it keeps none.
 static std::string tape_slot(int tape, unsigned kind, unsigned k) {
-    std::string path = "user/pf/save-mod-tape-" + std::to_string(tape + 1) + "/" + (kind ? "drum" : "synth") + "_slots.json";
+    std::string path = "user/pf/save-mod/tape-" + std::to_string(tape + 1) + "/" + (kind ? "drum" : "synth") + "_slots.json";
     auto f = mock::disk.find(path);
     if (f == mock::disk.end()) return "";
     plan::Span s[8];
@@ -88,7 +88,7 @@ static std::string unit_raw(unsigned kind, unsigned k) {
     return std::string("user/audio/") + (kind ? "drum/drum_" : "synth/synth_") + std::to_string(k) + ".raw";
 }
 static std::string tape_raw(int tape, unsigned kind, unsigned k, const char* before = "") {
-    return "user/pf/save-mod-tape-" + std::to_string(tape + 1) + "/" + before + (kind ? "drum_" : "synth_") + std::to_string(k) + ".raw";
+    return "user/pf/save-mod/tape-" + std::to_string(tape + 1) + "/" + before + (kind ? "drum_" : "synth_") + std::to_string(k) + ".raw";
 }
 
 // Each synth slot given an original_folder, as a sound loaded from the list has one.
@@ -177,11 +177,11 @@ int main(int argc, char** argv) {
     check("taken once the disk mode closed", tape_slot(0, 1, 5) == unit_slot(1, 5) && mock::disk[tape_raw(0, 1, 5)] == mock::disk[unit_raw(1, 5)]);
 
     // 7. A rename that fails leaves the tape's file as it was, and the slot is taken at a later poll.
-    std::string before = mock::disk["user/pf/save-mod-tape-1/synth_slots.json"];
+    std::string before = mock::disk["user/pf/save-mod/tape-1/synth_slots.json"];
     change_unit(0, 1, "a failed rename");
     mock::renames_failing = 1;
     frames(61);
-    check("a failed write leaves the tape's file as it was", mock::disk["user/pf/save-mod-tape-1/synth_slots.json"] == before || tape_slot(0, 0, 1) == unit_slot(0, 1));
+    check("a failed write leaves the tape's file as it was", mock::disk["user/pf/save-mod/tape-1/synth_slots.json"] == before || tape_slot(0, 0, 1) == unit_slot(0, 1));
     frames(120);
     check("and the slot is taken later", tape_slot(0, 0, 1) == unit_slot(0, 1));
 
@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
     check("after the load, tape 2 keeps its own", tape_keys(1, 0) == 0xff && tape_slot(1, 0, 3).find("tape two's") != std::string::npos);
 
     // 11. A tape the unit makes: its folder's files renamed old_.
-    mock::disk["user/pf/save-mod-tape-3/synth_slots.json"] = "{\n\"0\": {\"type\": \"fm\"}\n}\n";
+    mock::disk["user/pf/save-mod/tape-3/synth_slots.json"] = "{\n\"0\": {\"type\": \"fm\"}\n}\n";
     mock::disk[tape_raw(2, 1, 0)] = bytes(10, 1);
     mock::calls.clear();
     mock::tape = 2;
@@ -265,11 +265,11 @@ int main(int argc, char** argv) {
     frames(400);
     check("a new tape's folder takes the slots as the unit has them", tape_keys(2, 0) == 0xff && tape_slot(2, 0, 0) == unit_slot(0, 0) &&
           mock::disk[tape_raw(2, 1, 0)] == mock::disk[unit_raw(1, 0)]);
-    check("what it held is renamed old_", mock::disk.count("user/pf/save-mod-tape-3/old_synth_slots.json") == 1 && mock::disk.count(tape_raw(2, 1, 0, "old_")) == 1);
+    check("what it held is renamed old_", mock::disk.count("user/pf/save-mod/tape-3/old_synth_slots.json") == 1 && mock::disk.count(tape_raw(2, 1, 0, "old_")) == 1);
     check("a new tape puts nothing back", mock::calls.empty());
 
     // 12. A tape's file edited by hand: members that are no slot ignored, a slot with no type not put back.
-    mock::disk["user/pf/save-mod-tape-1/synth_slots.json"] =
+    mock::disk["user/pf/save-mod/tape-1/synth_slots.json"] =
         "{\"9\": {\"type\": \"fm\"}, \"x\": 1, \"2\": {\"name\": \"no type\"}, \"0\": " + unit_slot(0, 0) + "}";
     mock::calls.clear();
     mock::tape = 0;
@@ -301,7 +301,7 @@ int main(int argc, char** argv) {
         std::string older = unit_slot(0, 3);
         change_unit(0, 3, "for the sleeping worker");
         frames(120);
-        mock::disk["user/pf/save-mod-tape-1/synth_slots.json"] = "{\"3\": " + older + "}\n";
+        mock::disk["user/pf/save-mod/tape-1/synth_slots.json"] = "{\"3\": " + older + "}\n";
         mock::worker_asleep = true;
         mock::tape = 0;
         frames(1, 0, 1);

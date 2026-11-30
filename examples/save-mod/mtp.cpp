@@ -1,12 +1,13 @@
-// The pack `save mod`, version 13: each tape's own files of the pack, shown in the disk mode inside the tape's own
+// The pack `save mod`, version 14: each tape's own files of the pack, shown in the disk mode inside the tape's own
 // folder (`tape1` to `tape8`, beside tape.json, readme.txt and track_1.wav to track_4.wav), flat, under their names.
 //
-// From version 5 the pack keeps with each tape, in a folder of its own on the unit's disk (user/pf/save-mod-tape-N/,
-// N the tape from 1), the files synth_slots.json, drum_slots.json, synth_0.raw to synth_7.raw and drum_0.raw to
-// drum_7.raw. The base shows that folder in the disk mode as `save mod tape N`, at the top. Version 13 also shows each
-// of those files that is on the disk in the tape's own folder of the disk mode, so that a computer finds a tape's
-// slots with the tape. It is the same file on the disk, read and written through the firmware's own
-// filesystem-backed file class: nothing is copied, and nothing is moved.
+// From version 5 the pack keeps with each tape, in a folder of its own on the unit's disk (user/pf/save-mod/tape-N/,
+// N the tape from 1; up to version 13 user/pf/save-mod-tape-N/, migrated at the first frame of v14), the files
+// synth_slots.json, drum_slots.json, synth_0.raw to synth_7.raw and drum_0.raw to drum_7.raw. From version 14 the pack
+// declares no folder of its own in the disk mode, so the root of the disk mode holds nothing of save mod's; each tape's
+// folder of the disk mode shows those files instead, flat, so that a computer finds a tape's slots with the tape. It is
+// the same file on the disk, read and written through the firmware's own filesystem-backed file class: nothing is
+// copied, and nothing is moved.
 //
 // Two places of the firmware, each an 8-byte jump to a stub of mtp.s (profile.json says which, in words and sums):
 //
@@ -62,7 +63,7 @@ typedef int (*TapePlaceFn)(void* behaviour);
 
 enum { TAPES = 8, PATH = 64, FS_FILE_BYTES = 0x40 };
 
-static const char FOLDER[] = "user/pf/save-mod-tape-";   // + N + "/": the base's folder of the pack's card, place save-mod-tape-N
+static const char FOLDER[] = "user/pf/save-mod/tape-";   // + N + "/": a folder of the pack's own on the unit's disk, not shown in the disk mode
 static const char WRITE_MODE[] = "w+b";
 static const char* const JSON_NAMES[2] = { "synth_slots.json", "drum_slots.json" };
 static const char* const RAW_KINDS[2] = { "synth_", "drum_" };
@@ -100,7 +101,7 @@ extern "C" int save_mod_mtp_is_name(const char* name) {
     return 0;
 }
 
-// The tape's folder of the pack, "user/pf/save-mod-tape-N/", N from 1 to 8; its length, or 0 for another tape.
+// The tape's folder of the pack, "user/pf/save-mod/tape-N/", N from 1 to 8; its length, or 0 for another tape.
 static u32 folder_path(char* path, int tape) {
     if (tape < 1 || tape > TAPES) return 0;
     u32 at = copy(path, 0, FOLDER);

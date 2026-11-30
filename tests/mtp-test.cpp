@@ -35,12 +35,12 @@ int main() {
     check("other names, old_ files and the firmware's own are not", all && !save_mod_mtp_is_name(0));
 
     reset();
-    put("user/pf/save-mod-tape-1", 0, 1);
-    put("user/pf/save-mod-tape-1/synth_slots.json", 900, 0);
-    put("user/pf/save-mod-tape-1/synth_1.raw", 4000, 0);
-    put("user/pf/save-mod-tape-1/old_synth_2.raw", 4000, 0);
-    put("user/pf/save-mod-tape-1/drum_3.raw", 0, 0);
-    put("user/pf/save-mod-tape-2/drum_slots.json", 10, 0);
+    put("user/pf/save-mod/tape-1", 0, 1);
+    put("user/pf/save-mod/tape-1/synth_slots.json", 900, 0);
+    put("user/pf/save-mod/tape-1/synth_1.raw", 4000, 0);
+    put("user/pf/save-mod/tape-1/old_synth_2.raw", 4000, 0);
+    put("user/pf/save-mod/tape-1/drum_3.raw", 0, 0);
+    put("user/pf/save-mod/tape-2/drum_slots.json", 10, 0);
     save_mod_mtp_add((void*)8, 1);
     check("tape 1's folder lists what tape 1's folder holds, samples before their JSON file",
           adds == 3 && !strcmp(added[0], "synth_1.raw") && !strcmp(added[1], "synth_slots.json") && !strcmp(added[2], "drum_3.raw"));
@@ -50,21 +50,21 @@ int main() {
     check("no tape 0 or 9, and no folder node: nothing", adds == 0);
 
     reset();
-    put("user/pf/save-mod-tape-4", 0, 1);
-    put("user/pf/save-mod-tape-4/drum_slots.json", 10, 0);
+    put("user/pf/save-mod/tape-4", 0, 1);
+    put("user/pf/save-mod/tape-4/drum_slots.json", 10, 0);
     tape_place = 3;
     void* obj = save_mod_mtp_lookup((void*)8, "drum_slots.json");
-    check("the lookup of tape 4's drum_slots.json stands on user/pf/save-mod-tape-4/drum_slots.json",
-          obj && makes == 1 && !strcmp(made[0], "user/pf/save-mod-tape-4/drum_slots.json"));
+    check("the lookup of tape 4's drum_slots.json stands on user/pf/save-mod/tape-4/drum_slots.json",
+          obj && makes == 1 && !strcmp(made[0], "user/pf/save-mod/tape-4/drum_slots.json"));
     check("another name is the firmware's not-found", !save_mod_mtp_lookup((void*)8, "track_5.wav") && makes == 1);
     obj = save_mod_mtp_lookup((void*)8, "synth_6.raw");
     check("a name the computer brings gets an empty file first, then its object",
-          obj && makes == 2 && mock_file_size("user/pf/save-mod-tape-4/synth_6.raw") == 0 && save_mod_mtp_brought == 1);
+          obj && makes == 2 && mock_file_size("user/pf/save-mod/tape-4/synth_6.raw") == 0 && save_mod_mtp_brought == 1);
     tape_place = -1;
     check("a folder of no tape in the list: not found", !save_mod_mtp_lookup((void*)8, "drum_slots.json"));
     tape_place = 4;
     check("a tape with no folder of the pack: not found, and nothing made on the disk",
-          !save_mod_mtp_lookup((void*)8, "drum_slots.json") && find("user/pf/save-mod-tape-5/drum_slots.json") < 0);
+          !save_mod_mtp_lookup((void*)8, "drum_slots.json") && find("user/pf/save-mod/tape-5/drum_slots.json") < 0);
     tape_place = 8;
     check("the ninth place: not found", !save_mod_mtp_lookup((void*)8, "drum_slots.json"));
     return failures ? 1 : 0;

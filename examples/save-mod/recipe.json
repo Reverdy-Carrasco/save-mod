@@ -1,7 +1,7 @@
 {
-  "about": "Per-tape mixer pages 2, 3 and 4, the master effect, its switch and a pack's effect riding it, the mixer's two memories M1 and M2, and the tape speed, kept with each tape as the member save_mod through level 7 of the base; and, from version 5, the synth's and the drum's eight slots, with their samples, kept in a folder of each tape's own, all sixteen from version 7 (save mod tape 1 to 8, shown in the disk mode). Versions 6, 8 and 9 put a tape's slots back when the tape is loaded; from version 10 the interface has each slot's engine take the sound put on it, as it does for the sound list; from version 11 a synth slot keeps with each tape the values the base keeps for its sound (the engine of a pack it rides, and the packs' values of level 7), and is put back through the firmware's own job of the sound list, which the base watches; version 12 writes the slot's engine type word to dsynth before the list's job, so that the base's engines unit holds the ride until the factory runs and confirms the type. It changes no place of the firmware and needs the base. Version 13 changes two places of the firmware (profile.json): each tape's folder of the disk mode also shows, flat, the pack's files of that tape that are on the disk (synth_slots.json, drum_slots.json, synth_N.raw, drum_N.raw), the same files as in save mod tape N. It does not go with 8 tracks, which changes the same two places.",
+  "about": "Per-tape mixer pages 2, 3 and 4, the master effect, its switch and a pack's effect riding it, the mixer's two memories M1 and M2, and the tape speed, kept with each tape as the member save_mod through level 7 of the base; and, from version 5, the synth's and the drum's eight slots, with their samples, kept in a folder of each tape's own, all sixteen from version 7 (save mod tape 1 to 8, shown in the disk mode up to version 13). Versions 6, 8 and 9 put a tape's slots back when the tape is loaded; from version 10 the interface has each slot's engine take the sound put on it, as it does for the sound list; from version 11 a synth slot keeps with each tape the values the base keeps for its sound (the engine of a pack it rides, and the packs' values of level 7), and is put back through the firmware's own job of the sound list, which the base watches; version 12 writes the slot's engine type word to dsynth before the list's job, so that the base's engines unit holds the ride until the factory runs and confirms the type. Version 13 changes two places of the firmware (profile.json): each tape's folder of the disk mode also shows, flat, the pack's files of that tape that are on the disk (synth_slots.json, drum_slots.json, synth_N.raw, drum_N.raw), the same files as in save mod tape N. It does not go with 8 tracks, which changes the same two places. Version 14 drops the folders of the pack from the disk mode: none of 'save mod tape 1' to 'save mod tape 8' is shown at the root of the disk mode anymore (the files are still shown in each tape's folder, by the two places version 13 added). The files move at the first frame from user/pf/save-mod-tape-N/ to user/pf/save-mod/tape-N/, a folder of the pack's own that the disk mode does not show, and the v13 folder is left empty.",
   "name": "save mod",
-  "version": 13,
+  "version": 14,
   "interface": 1,
   "build": "build_save_mod",
   "sources": [
@@ -22,40 +22,7 @@
     "pick": null,
     "pictures": false,
     "input": null,
-    "folders": [
-      {
-        "name": "save mod tape 1",
-        "place": "save-mod-tape-1"
-      },
-      {
-        "name": "save mod tape 2",
-        "place": "save-mod-tape-2"
-      },
-      {
-        "name": "save mod tape 3",
-        "place": "save-mod-tape-3"
-      },
-      {
-        "name": "save mod tape 4",
-        "place": "save-mod-tape-4"
-      },
-      {
-        "name": "save mod tape 5",
-        "place": "save-mod-tape-5"
-      },
-      {
-        "name": "save mod tape 6",
-        "place": "save-mod-tape-6"
-      },
-      {
-        "name": "save mod tape 7",
-        "place": "save-mod-tape-7"
-      },
-      {
-        "name": "save mod tape 8",
-        "place": "save-mod-tape-8"
-      }
-    ],
+    "folders": [],
     "asks": [
       {
         "kind": "keeps",

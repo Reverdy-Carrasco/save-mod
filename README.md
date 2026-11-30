@@ -16,6 +16,7 @@ There are two versions of the slots part. Only one of them goes into `user/pk/` 
 | `save mod v7.pack` | 7 | Keeps each tape's sixteen slots in its folder. It writes nothing of the unit's own |
 | `save mod v11.pack` | 11 | Does the same, and **puts a tape's slots back** when that tape is loaded, a synth slot's pack engine and packs' values with it |
 | `save mod v13.pack` | 13 | Does what version 11 does (with version 12's fix), and also **shows each tape's slot files in the tape's own folder of the disk mode**. It changes two places of the firmware and does not go with `8 tracks` |
+| `save mod v14.pack` | 14 | Does what version 13 does, and **drops the eight folders of the pack from the disk mode's root**. The slot files stay shown in each tape's own folder; on the unit's disk the pack keeps them in `user/pf/save-mod/tape-N/` (the pack declares no folder of its own). Files are moved at the first frame from the v13 path |
 
 Versions 5 and 6, tried on a unit, kept only the slots that changed while a tape was loaded, so a tape took back few of its slots. Versions 7 and 9 replace them. Version 8 put a tape's sounds on its slots but did not have the slots' engines take them: the sound list showed the tape's sounds while the slots still played the ones before. Version 9 had the worker apply them, and the unit froze once while it was played during a put-back. Version 10 has the interface apply them, as it does for the sound list. Version 11 keeps with each synth slot the values the base keeps for its sound, the engine of a pack it rides among them, and puts the slot back through the firmware's own job of the sound list: with version 10 a slot that rode a pack's engine (`oud`, say) showed the tape's sound in the list but played the unit's dsynth.
 
@@ -60,7 +61,7 @@ The values of `eq`, `fx`, `master` and of the memories' `params` are the same si
 
 ## The slots kept with each tape (versions 5 to 8)
 
-Each tape has a folder of its own, shown in the disk mode beside `synth`, `drum`, `tapes` and `mixdown`: `save mod tape 1` to `save mod tape 8`, for tapes 1 to 8 of the tape list. On the unit's disk they are `user/pf/save-mod-tape-1/` to `user/pf/save-mod-tape-8/`. A folder holds, under the unit's own names:
+Each tape has a folder of its own on the unit's disk, `user/pf/save-mod/tape-1/` to `user/pf/save-mod/tape-8/`, for tapes 1 to 8 of the tape list. From version 14 those folders are inside the pack's own folder and the pack declares no folder of its own in the disk mode, so none of this shows at the root of the disk mode. Up to version 13 the folders stood under `user/pf/save-mod-tape-N/` and were shown in the disk mode as `save mod tape 1` to `save mod tape 8`; the files are moved at the first frame of version 14. A folder holds, under the unit's own names:
 
 | File | What it holds |
 |---|---|
@@ -93,9 +94,11 @@ The log's lines begin with `save_mod_slots:`. At the start: `save_mod_slots: ver
 
 What the folders cost: up to 18 files a folder, a sampler slot's sample each (a drum kit's can be 3.5 MB), so some tens of megabytes a tape. A sample is copied 64 KiB a frame for a whole set or a put-back, 32 KiB a frame for one slot that changed. The pack keeps 192 KiB of working memory for its texts and copies.
 
-## The slots in the tape's own folder of the disk mode (version 13)
+## The slots in the tape's own folder of the disk mode (version 13 and later)
 
-In the disk mode, each tape's folder under `tapes` (`tape1` to `tape8`) holds, beside the unit's `tape.json`, `readme.txt` and `track_1.wav` to `track_4.wav`, the files of that tape's folder of the pack that are on the disk, flat, under their names: `synth_slots.json`, `drum_slots.json`, `synth_0.raw` to `synth_7.raw` and `drum_0.raw` to `drum_7.raw` (at most 18; `old_` files are not shown). They are the files of `user/pf/save-mod-tape-N/`, the same as in `save mod tape N`, read and written through the firmware's own file class: a JSON file copied to the computer, changed and copied back lands in the tape's folder of the pack, and is taken the next time that tape is loaded. A name of the eighteen that the computer brings to a tape folder, when the pack's folder of that tape exists, gets its file there.
+In the disk mode, each tape's folder under `tapes` (`tape1` to `tape8`) holds, beside the unit's `tape.json`, `readme.txt` and `track_1.wav` to `track_4.wav`, the files of that tape's folder of the pack that are on the disk, flat, under their names: `synth_slots.json`, `drum_slots.json`, `synth_0.raw` to `synth_7.raw` and `drum_0.raw` to `drum_7.raw` (at most 18; `old_` files are not shown). They are the files of `user/pf/save-mod/tape-N/` (up to version 13: `user/pf/save-mod-tape-N/`), read and written through the firmware's own file class: a JSON file copied to the computer, changed and copied back lands in the tape's folder of the pack, and is taken the next time that tape is loaded. A name of the eighteen that the computer brings to a tape folder gets its file there (the pack's folder of that tape is made first when it is not there).
+
+Up to version 13 the same files were also shown in eight folders of the pack's own at the root of the disk mode, `save mod tape 1` to `save mod tape 8`. Version 14 drops those: the pack declares no folder of its own, so none of them appears, and the files only show in `tapes/tape1` to `tapes/tape8`. The pack's own storage moves from `user/pf/save-mod-tape-N/` to `user/pf/save-mod/tape-N/`, inside the pack's own folder (which the disk mode does not list the contents of): the move happens at the first frame of the pack, once, idempotently, and the log names how many files moved and on how many tapes. The v13 folders are handed to the firmware's remove; a filesystem that holds rmdir behind the same syscall takes them off, one that does not leaves them empty and unused (not shown in the disk mode, since the v14 card declares no folder).
 
 This takes two places of the firmware, each an 8-byte jump to a stub of `examples/save-mod/mtp.s` (`examples/save-mod/profile.json` says which, in words and checksums):
 
@@ -104,7 +107,9 @@ This takes two places of the firmware, each an 8-byte jump to a stub of `example
 | `0x8fcaf730` | the builder of a tape's folder in the disk mode, at the test that ends its loop over the four track files | the firmware's own test; at the loop's end, adds the pack's files of that tape that are on the disk |
 | `0x8fcbbb86` | the search of a tape folder's file by its name, behind the comparison with `track_4.wav` | for one of the eighteen names, answers a file object made as the firmware makes the one of `tape.json`; otherwise the firmware's not-found |
 
-Both places are also changed by `8 tracks` (for its track files 5 to 8). The loader refuses a second pack on a place another pack holds, so version 13 and `8 tracks` are not installed together: use version 11 with `8 tracks`. Removing version 13 leaves the files on the disk; they are then shown only in `save mod tape N` again, by any other version of the pack.
+Both places are also changed by `8 tracks` (for its track files 5 to 8). The loader refuses a second pack on a place another pack holds, so version 13 and `8 tracks` are not installed together: use version 11 with `8 tracks`. Removing version 13 or 14 leaves the files on the disk; version 14 leaves them under `user/pf/save-mod/tape-N/`, where a later install reads them back.
+
+**Removing version 14 cleanly:** take the pack out of `user/pk/`, then delete the folder `user/pf/save-mod/` in the bootloader's drive mode (or from the open-field tools) if you want a fully clean disk. The files are never shown in the disk mode once the pack is gone (the pack declared them nowhere), so there is nothing to clean from the disk mode itself.
 
 ## Backward compatibility
 
@@ -171,6 +176,7 @@ python -I tests/run-tape-plan-tests.py <synth_slots.json> <drum_slots.json>
 
 ## Status
 
+- **Version 14**: sources only, not yet built. Changes the recipe's `card.folders` to the empty list (the pack declares no folder of its own in the disk mode), the storage path to `user/pf/save-mod/tape-N/`, and adds a one-shot migration at the first frame from the v13 path. Tests of the slot part (`tests/run-tape-plan-tests.py`) pass on the v14 paths; tests of the disk mode part pass with the sources updated. **Not built, not run on a unit.**
 - **Version 13**: built and checked with `pack_build.py check`: format 3, 2 places of the firmware, both with their sums as the OS 1.7.3+0 file has them, none of base 44's or base 49's. The disk mode's part was tested on a computer only (tests/mtp-test.cpp, over stand-ins of the firmware's calls); versions 11's tests still pass. **It has not run on a unit yet.** Built with the same Linux toolchain as `out/save mod v11.pack`, which it rebuilds byte for byte. Version 12's sources did not build (their card still said version 11); version 13 writes the card again.
 - **Version 11**: built and checked with `pack_build.py check`, 0 places of the firmware. Its texts, the reading of the base's file and its frames were tested on a computer only, over a disk in memory and a stand-in of the list's job and of the base. **It has not run on a unit yet.** `out/save mod v7.pack` is version 7 as built from the sources of version 10; the sources of version 11 build a version 7 that does the same.
 - **Version 10** ran on a unit (open-field 0.26, base 44): with the unit's own engines the slots put back played the tape's sounds; a slot whose sound rides a pack's engine showed its name but played the unit's dsynth.

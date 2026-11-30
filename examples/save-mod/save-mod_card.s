@@ -22,62 +22,18 @@ op1f_card_save_mod_level:
 .global op1f_card_save_mod
 .type op1f_card_save_mod, STT_OBJECT
 op1f_card_save_mod:
-    .long 0x44524143, 64, 7, 13
+    .long 0x44524143, 64, 7, 14
     .ascii "save mod"
     .fill 8, 1, 0
     .long save_mod_frame
     .long 0
     .long 0
     .long 0
-    .long op1f_card_save_mod_folders
-    .long 8
+    .long 0
+    .long 0
     .long op1f_card_save_mod_asks
     .long 1
 .size op1f_card_save_mod, .-op1f_card_save_mod
-.global op1f_card_save_mod_folders
-.type op1f_card_save_mod_folders, STT_OBJECT
-op1f_card_save_mod_folders:
-    .ascii "save mod tape 1"
-    .fill 1, 1, 0
-    .ascii "save-mod-tape-1"
-    .fill 1, 1, 0
-    .long 1
-    .ascii "save mod tape 2"
-    .fill 1, 1, 0
-    .ascii "save-mod-tape-2"
-    .fill 1, 1, 0
-    .long 1
-    .ascii "save mod tape 3"
-    .fill 1, 1, 0
-    .ascii "save-mod-tape-3"
-    .fill 1, 1, 0
-    .long 1
-    .ascii "save mod tape 4"
-    .fill 1, 1, 0
-    .ascii "save-mod-tape-4"
-    .fill 1, 1, 0
-    .long 1
-    .ascii "save mod tape 5"
-    .fill 1, 1, 0
-    .ascii "save-mod-tape-5"
-    .fill 1, 1, 0
-    .long 1
-    .ascii "save mod tape 6"
-    .fill 1, 1, 0
-    .ascii "save-mod-tape-6"
-    .fill 1, 1, 0
-    .long 1
-    .ascii "save mod tape 7"
-    .fill 1, 1, 0
-    .ascii "save-mod-tape-7"
-    .fill 1, 1, 0
-    .long 1
-    .ascii "save mod tape 8"
-    .fill 1, 1, 0
-    .ascii "save-mod-tape-8"
-    .fill 1, 1, 0
-    .long 1
-.size op1f_card_save_mod_folders, .-op1f_card_save_mod_folders
 .global op1f_card_save_mod_asks
 .type op1f_card_save_mod_asks, STT_OBJECT
 op1f_card_save_mod_asks:

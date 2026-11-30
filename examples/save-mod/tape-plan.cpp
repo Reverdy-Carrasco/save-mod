@@ -2,8 +2,11 @@
 // `save_mod` of save-mod.cpp, which this file leaves as it is.
 //
 // What the owner meets:
-//   each tape has a folder of its own, shown in the disk mode beside the unit's: `save mod tape 1` to `save mod tape 8`
-//   (on the unit's disk user/pf/save-mod-tape-1/ to user/pf/save-mod-tape-8/), tape N being the tape list's tape N.
+//   each tape has a folder of its own on the unit's disk, user/pf/save-mod/tape-1/ to user/pf/save-mod/tape-8/
+//   (up to version 13 user/pf/save-mod-tape-N/, migrated at the first frame of v14), tape N being the tape list's
+//   tape N. From version 14 those folders are inside the pack's own folder and the pack declares no folder of its own
+//   in the disk mode: none of this shows at the root of the disk mode. The same files are shown in each tape's folder
+//   of the disk mode, flat, by mtp.cpp.
 //   It holds, under the unit's own names:
 //     synth_slots.json, drum_slots.json   the slots the tape keeps: a JSON object whose members "0" to "7" are slot
 //                                         1 to 8, each the slot's object as the unit wrote it into its own file
@@ -207,7 +210,8 @@ static const char* const KIND_NAME[2] = { "synth", "drum" };
 static const char* const UNIT_FILE[2] = { "user/synth_slots.json", "user/drum_slots.json" };
 static const char* const UNIT_AUDIO[2] = { "user/audio/synth/", "user/audio/drum/" };
 static const char* const SLOTS_NAME[2] = { "synth_slots.json", "drum_slots.json" };
-static const char FOLDER_HEAD[] = "user/pf/save-mod-tape-";   // and the tape's number, 1 to 8, and a slash
+static const char FOLDER_HEAD[] = "user/pf/save-mod/tape-";   // and the tape's number, 1 to 8, and a slash. From v14, inside the pack's own folder, which does not show in the disk mode
+static const char V13_FOLDER_HEAD[] = "user/pf/save-mod-tape-";   // v13 and earlier: the folder of the pack's card, moved into FOLDER_HEAD's at the first frame of v14
 static const char TEMP_TEXT[] = "tmp/save_mod_slots.part";
 static const char TEMP_RAW[] = "tmp/save_mod_raw.part";
 static const char TEMP_FOLDER[] = "tmp/";
@@ -325,7 +329,7 @@ static u32 put_digit(char* out, u32 at, u32 digit) {
     return at;
 }
 
-// user/pf/save-mod-tape-<tape + 1>/
+// user/pf/save-mod/tape-<tape + 1>/
 static u32 folder_path(char* out, int tape) {
     u32 at = put(out, 0, FOLDER_HEAD);
     at = put_digit(out, at, (u32)tape + 1u);
@@ -987,14 +991,74 @@ static void give_up() {
     p.work = IDLE;
 }
 
+// v14: move a tape's files from the v13 folder (user/pf/save-mod-tape-N/) into the v14 folder (user/pf/save-mod/tape-N/).
+// The call is cheap when the v13 folder is not there (18 FILE_SIZE calls that all answer -1) and runs once at the first
+// frame, before any poll or take. The v13 folder, once empty, is handed to STOCK_REMOVE: a filesystem that holds rmdir
+// behind the same syscall takes it, one that does not leaves it empty and unused (not shown in the disk mode, since the
+// v14 card declares no folder). The log names the count of files moved, per tape, if any.
+static u32 migrate_v13_tape(int tape) {
+    char old_folder[PATH_ROOM];
+    char new_folder[PATH_ROOM];
+    char old_path[PATH_ROOM];
+    char new_path[PATH_ROOM];
+    u32 at = put(old_folder, 0, V13_FOLDER_HEAD);
+    at = put_digit(old_folder, at, (u32)tape + 1u);
+    put(old_folder, at, "/");
+    at = put(new_folder, 0, FOLDER_HEAD);
+    at = put_digit(new_folder, at, (u32)tape + 1u);
+    put(new_folder, at, "/");
+    u32 moved = 0;
+    int made = 0;                                             // the v14 folder made only if the v13 folder holds files
+    // The two JSON files, then the sixteen samples.
+    for (u32 k = 0; k < (u32)KINDS; ++k) {
+        u32 oat = put(old_path, 0, old_folder);
+        put(old_path, oat, SLOTS_NAME[k]);
+        if (STOCK_FILE_SIZE(old_path) < 0) continue;
+        if (!made) { STOCK_MAKE_FOLDERS(new_folder); made = 1; }
+        u32 nat = put(new_path, 0, new_folder);
+        put(new_path, nat, SLOTS_NAME[k]);
+        if (STOCK_RENAME(old_path, new_path)) ++moved;
+    }
+    for (u32 k = 0; k < (u32)KINDS; ++k) {
+        for (u32 n = 0; n < (u32)SLOTS; ++n) {
+            u32 oat = put(old_path, 0, old_folder);
+            raw_name(old_path, oat, k, n);
+            if (STOCK_FILE_SIZE(old_path) < 0) continue;
+            if (!made) { STOCK_MAKE_FOLDERS(new_folder); made = 1; }
+            u32 nat = put(new_path, 0, new_folder);
+            raw_name(new_path, nat, k, n);
+            if (STOCK_RENAME(old_path, new_path)) ++moved;
+        }
+    }
+    if (made) {
+        char bare[PATH_ROOM];
+        u32 bat = put(bare, 0, V13_FOLDER_HEAD);
+        put_digit(bare, bat, (u32)tape + 1u);
+        STOCK_REMOVE(bare);                                   // its answer is not read: a folder left empty is harmless
+    }
+    return moved;
+}
+
+static void migrate_from_v13() {
+    u32 total = 0;
+    u32 tapes_touched = 0;
+    for (int tape = 0; tape < (int)TAPES; ++tape) {
+        u32 moved = migrate_v13_tape(tape);
+        if (moved) { total += moved; ++tapes_touched; }
+    }
+    if (total) say(3, 24, "save_mod_slots: v14 migration, %u file(s) moved from the v13 folder on %u tape(s)",
+                   (int)total, (int)tapes_touched);
+}
+
 extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsigned made_too) {
     if (!p.started) {
         p.started = 1;
+        migrate_from_v13();
         p.copy.from = -1;
         p.copy.to = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 13 : 7, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 14 : 7, p.tape + 1);
         if (p.tape >= 0) p.check_whole = 1;
     }
     if (loads) {
