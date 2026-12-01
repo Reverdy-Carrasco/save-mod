@@ -45,6 +45,15 @@
 //     job routes the slot's object (its op1f_engine, op1f_effect and packs' values at its top, merged in by the
 //     take) through the base's op1f_keeps_read_list_synth, which hands the base those values and tells it a load:
 //     the base writes .sounds, tells the effects unit again, and the ride is posed
+//   [version 16] the slot's engine type word (0x11904714) is also set to dsynth (12) at the first frame for each
+//     synth slot whose .sounds values hold op1f_engine, the same reason version 12 did it for the list's job's own
+//     slots. Where the base's first_frame reads .sounds and hands OP1F_KEPT_START to the engines and effects units,
+//     the engines unit posts the ride for the slot (places[place].ride = id), but the engines frame drops it
+//     within a few frames because TYPE_WORDS[k] is whatever the firmware's factory last wrote (not DSYNTH for a
+//     slot the owner has not played yet). Written before any engines frame sees the slot, the ride holds. The
+//     factory, when it later runs at the apply, writes 12 again (the slot's "type" is "dsynth"): no conflict with
+//     this pre-write. Nothing is done for a sampler slot (the firmware's own engine stays), and nothing for a
+//     slot's effect: an effect's ride does not watch TYPE_WORDS, only an engine's does
 //
 // How, all on the display thread but the put-back of version 6:
 //   every POLL_FRAMES frames, one of the unit's two files is read whole, synth and drum by turns, and each slot's
@@ -1067,7 +1076,7 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         p.copy.to = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 15 : 7, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 16 : 7, p.tape + 1);
         if (p.tape >= 0) p.check_whole = 1;
 #if TAPE_PLAN_RESTORE
         // v15: the tape the unit boots on is already loaded, so load() will not run for it on its own.
@@ -1079,6 +1088,26 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         // on another tape between the save and the reboot) is never posed.
         if (p.tape >= 0) {
             back_begin(0);
+            // v16: for synth slots where .sounds holds op1f_engine, force TYPE_WORDS = DSYNTH so the base's own
+            // ride (posed at its first_frame from OP1F_KEPT_START) holds. Without it, the engines frame drops the
+            // ride within a few frames because TYPE_WORDS[k] is whatever the firmware's factory last wrote (not
+            // DSYNTH for a slot the owner has not played). read_values has run inside back_begin and filled
+            // p.unit_values from .sounds into chunk; if back_begin bailed before read_unit (no tape folder),
+            // read_unit by ourselves so the pre-write happens whatever the tape's folder holds.
+            if (p.unit_values[0].end == 0 && p.unit_values[1].end == 0 && p.unit_values[2].end == 0 &&
+                p.unit_values[3].end == 0 && p.unit_values[4].end == 0 && p.unit_values[5].end == 0 &&
+                p.unit_values[6].end == 0 && p.unit_values[7].end == 0) {
+                (void)read_unit(0);
+            }
+#ifndef SAVE_MOD_HOST
+            for (u32 k = 0; k < (u32)SLOTS; ++k) {
+                if (p.unit_values[k].end == 0 || !plan::has_inner(chunk, p.unit_values[k])) continue;
+                char eng[plan::TYPE_ROOM];
+                if (plan::member_text(chunk, p.unit_values[k], "op1f_engine", eng) && eng[0]) {
+                    *(volatile u32*)(unsigned long)(TYPE_WORDS + 4u * k) = (u32)DSYNTH_TYPE;
+                }
+            }
+#endif
             if (p.work == IDLE) back_kind_done();
         }
 #endif
