@@ -36,6 +36,15 @@
 //     writes it only when it runs, and the factory runs only when the interface applies the slot, which does not
 //     happen for a slot that is not the current one). The firmware's factory, once it runs, writes the same value
 //     (the file's type is "dsynth"), so the write stays consistent
+//   [version 15] the put-back is also fired once at the first frame for the tape the unit boots on. Before,
+//     back_begin ran only at a tape switch (load() below), so a pack's effect or engine that the tape's folder
+//     held but the base's file user/pf/.sounds did not any longer (a change on another tape between the save and
+//     the reboot) was never put back on that slot: the base loads .sounds at its first frame, tells the effects
+//     unit for each slot of a sound that matches, and from then on the slot's ride is what .sounds held. With
+//     version 15 the put-back runs then too, where the tape's slots differ from unit_text + .sounds, and the list's
+//     job routes the slot's object (its op1f_engine, op1f_effect and packs' values at its top, merged in by the
+//     take) through the base's op1f_keeps_read_list_synth, which hands the base those values and tells it a load:
+//     the base writes .sounds, tells the effects unit again, and the ride is posed
 //
 // How, all on the display thread but the put-back of version 6:
 //   every POLL_FRAMES frames, one of the unit's two files is read whole, synth and drum by turns, and each slot's
@@ -1058,8 +1067,21 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         p.copy.to = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 14 : 7, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 15 : 7, p.tape + 1);
         if (p.tape >= 0) p.check_whole = 1;
+#if TAPE_PLAN_RESTORE
+        // v15: the tape the unit boots on is already loaded, so load() will not run for it on its own.
+        // Fire the put-back here, the same as a tape switch would: back_begin reads the tape's folder, takes the
+        // slots that differ from user/*_slots.json + .sounds, and sends the synth's non-sampler slots through the
+        // firmware's sound-list job, which the base watches at its L1/L2. That is the only path by which the
+        // tape's op1f_engine / op1f_effect / packs' values reach the base at the start: without it, the base
+        // keeps whatever .sounds held, and a pack's effect saved on this tape but not reflected in .sounds (set
+        // on another tape between the save and the reboot) is never posed.
+        if (p.tape >= 0) {
+            back_begin(0);
+            if (p.work == IDLE) back_kind_done();
+        }
+#endif
     }
     if (loads) {
         p.pending_load = 1;

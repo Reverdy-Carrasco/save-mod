@@ -402,6 +402,39 @@ int main(int argc, char** argv) {
         check("no preset file of the list left", mock::disk.count("tmp/smod_1.json") == 0 && mock::open_handles() == 0);
     }
 
+    // 16. [v15] The tape the unit boots on is restored at the first frame, even without a load notification.
+    // Without v15, back_begin ran only on a tape switch; a pack's effect or engine the tape's folder held but the
+    // base's .sounds did not reflect was never put back. With v15, the first frame alone triggers the put-back.
+    if (TAPE_PLAN_RESTORE) {
+        p = decltype(p)();                                  // fresh pack state: the boot
+        mock::calls.clear();
+        mock::lines.clear();
+        mock::jobs.clear();
+        mock::list_queue.clear();
+        mock::rows.clear();
+        mock::write_sounds();                               // .sounds has no rides for any slot
+        mock::tape = 0;                                     // the unit boots on tape 1, already loaded
+        change_unit(0, 2, "plain dsynth on boot");          // the unit's slot 3 is a plain dsynth
+        // the tape's folder for tape 1, slot 3, keeps op1f_engine "oud" with the plain object
+        std::string OUD_TAPE_SLOT = "{\"op1f_engine\":\"oud\",\"vowel_layer\":{\"a\": 3},\"name\":\"made up 3\",\"type\":\"dsynth\",\"knobs\":[1, 2, 3, 4]}";
+        mock::disk["user/pf/save-mod/tape-1/synth_slots.json"] = "{\n\"2\": " + OUD_TAPE_SLOT + "\n}\n";
+        // no "load" notification: the tape is already loaded. frames(1, 0, 0, 0) runs the first frame plain.
+        frames(300);
+        check("v15: the boot-tape put-back runs with no load notification", count("list", 0, 2) == 1 && count("ride \"oud\"", 0, 2) == 1);
+        check("v15: it names the slot in the log", said("to be put back:"));
+        check("v15: nothing touched for a slot the tape's folder does not name", mock::rows.count(0) == 0 && mock::rows.count(1) == 0 &&
+              mock::rows.count(3) == 0 && mock::rows.count(4) == 0 && mock::rows.count(5) == 0 && mock::rows.count(6) == 0);
+
+        // A fresh boot on a tape whose folder matches: no put-back, no list call.
+        p = decltype(p)();
+        mock::calls.clear();
+        mock::lines.clear();
+        mock::jobs.clear();
+        mock::list_queue.clear();
+        frames(300);
+        check("v15: no put-back when the tape's folder matches the unit", count("list", 0, 2) == 0);
+    }
+
     // The lines, for whoever reads the test's output.
     for (const std::string& l : mock::lines) std::printf("      line %s\n", l.c_str());
     std::printf("%d failure(s)\n", failures);
