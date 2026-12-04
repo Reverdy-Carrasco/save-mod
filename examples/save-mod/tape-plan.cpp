@@ -296,9 +296,13 @@ static struct {
     u32 values_said;
     Copy copy;
     u32 taken, refused, named, no_sample_said;            // counts for the lines
-    u32 check_whole;                                      // the tape's folder to be looked at: does it hold all sixteen?
-    u32 whole_kinds;                                      // kinds still to be taken whole (bit 0 synth, bit 1 drum)
-    u32 whole_taking;                                     // the work under way takes a kind whole
+    // v18: fields check_whole, whole_kinds and whole_taking of versions 7 to 17 have been dropped.
+    // A tape's folder is no longer filled whole at the first load (take_whole): the pack's own
+    // poll(kind) takes a slot when its object or sample changes under the owner's hand, and the
+    // tape's folder is sparse — it holds only the slots the owner has touched. A fresh tape costs
+    // no bulk copy (seven .raw up to a megabyte each per kind is what spiked the display thread in
+    // version 17c, logs cards: 'save mod beta' frame call 5.12 s cumulated / 256 frames on tape 4,
+    // open-field 0.36 base 54).
 #if TAPE_PLAN_RESTORE
     u32 back_kind;                                        // the kind the put-back is at
     u32 wait_frames;
@@ -576,7 +580,7 @@ static void take_next_sample() {
             unit_raw_path(from, p.kind, k);
             tape_raw_path(to, p.tape, p.kind, k);
             folder_path(folder, p.tape);
-            if (copy_begin(&p.copy, from, to, folder, p.whole_taking ? (u32)CHUNK : (u32)CHUNK_SMALL)) return;   // a chunk a frame from the next
+            if (copy_begin(&p.copy, from, to, folder, (u32)CHUNK_SMALL)) return;   // a chunk a frame from the next
             say_text(2, 2, "save_mod_slots: the sample of %s slot %d could not be copied: the slot is not taken", KIND_NAME[p.kind], (int)k + 1);
             p.mask &= ~(1u << k);
         }
@@ -600,8 +604,6 @@ static void take_frame() {
 // The tape's file of the kind written anew: the slots taken from the unit's file, the others as the tape kept them.
 static void take_write() {
     p.work = IDLE;
-    u32 whole = p.whole_taking;
-    p.whole_taking = 0;
     if (!p.mask) return;
     char path[PATH_ROOM], folder[PATH_ROOM];
     read_values(p.kind);                                  // v11: `chunk` held the samples' copies since the poll
@@ -639,61 +641,19 @@ static void take_write() {
             p.base_hash[p.kind][k] = slot_hash(k);
             p.base_size[p.kind][k] = p.unit_sizes[k];
         }
-    if (whole && p.mask == (u32)ALL_SLOTS)
-        say_text(3, 23, "save_mod_slots: all eight %s slots kept with tape %d from now on", KIND_NAME[p.kind], p.tape + 1);
     ++p.taken;
-    if (p.taken <= 16u && !whole) say_text(3, 9, "save_mod_slots: %s slots of tape %d written, mask 0x%02x (bit 0 slot 1)", KIND_NAME[p.kind], p.tape + 1, (int)p.mask);
-}
-
-// ---------------------------------------------------------------- a whole set
-
-// The kinds the tape's folder does not hold whole (bit 0 synth, bit 1 drum): a file missing or of another form, a slot
-// missing, or a sampler slot whose sample is not there.
-static u32 missing_kinds(int tape) {
-    u32 kinds = 0;
-    char path[PATH_ROOM];
-    for (u32 kind = 0; kind < (u32)KINDS; ++kind) {
-        tape_slots_path(path, tape, kind);
-        int got = read_whole(path, tape_text, sizeof tape_text);
-        Span slots[SLOTS];
-        u32 ignored = 0;
-        if (got < 0 || !plan::object_slots(tape_text, (u32)got, slots, &ignored)) { kinds |= 1u << kind; continue; }
-        for (u32 k = 0; k < (u32)SLOTS; ++k) {
-            char type[plan::TYPE_ROOM];
-            if (!slots[k].end) { kinds |= 1u << kind; break; }
-            plan::member_text(tape_text, slots[k], "type", type);
-            if (!plan::has_sample(kind, type)) continue;
-            tape_raw_path(path, tape, kind, k);
-            if (STOCK_FILE_SIZE(path) < 0) { kinds |= 1u << kind; break; }
-        }
-    }
-    return kinds;
-}
-
-// All eight slots of a kind taken as the unit has them, with their samples.
-static void take_whole(u32 kind) {
-    if (!read_unit(kind)) return;
-    u32 samples = 0;
-    for (u32 k = 0; k < (u32)SLOTS; ++k) {
-        // A baseline that differs from the unit: a slot the set fails to take is taken at the next poll.
-        p.base_hash[kind][k] = slot_hash(k) ^ 1u;
-        p.base_size[kind][k] = -2;
-        if (p.unit_sizes[k] >= 0) samples |= 1u << k;
-    }
-    p.known[kind] = 1;
-    p.kind = kind;
-    p.mask = (u32)ALL_SLOTS;
-    p.sample_mask = samples;
-    p.slot = 0;
-    p.whole_taking = 1;
-    u32 count = 0;
-    for (u32 k = 0; k < (u32)SLOTS; ++k) count += (samples >> k) & 1u;
-    say_text(3, 25, "save_mod_slots: all eight %s slots of tape %d to be taken, %d with a sample", KIND_NAME[kind], p.tape + 1, (int)count);
-    p.work = TAKE_COPY;
-    take_next_sample();
+    if (p.taken <= 16u) say_text(3, 9, "save_mod_slots: %s slots of tape %d written, mask 0x%02x (bit 0 slot 1)", KIND_NAME[p.kind], p.tape + 1, (int)p.mask);
 }
 
 // ---------------------------------------------------------------- a tape the unit made
+//
+// v18: missing_kinds() and take_whole() of versions 7 to 17 are gone. A tape the pack sees for the
+// first time, a new tape, or a copy is no longer filled whole from the unit at the load: the folder
+// stays empty and each slot's file is written by the poll above, one slot at a time, when the owner
+// has changed it. Opening a fresh tape no longer pulls the display thread into a bulk copy of up to
+// 16 MB (seven synth samples + seven drum samples, 32 KiB a frame each). An owner who touches no
+// slot on a tape leaves no file behind, and back_begin_with_mask() below handles a missing file as
+// "nothing to put back" (its got == -1 branch), as before.
 
 // The folder of a tape the unit just made held a tape that is gone: each of its files renamed old_<name>.
 static void made(int tape) {
@@ -1062,9 +1022,7 @@ static void load() {
     p.tape = now;
     p.known[0] = 0;
     p.known[1] = 0;
-    p.whole_kinds = 0;                                    // a set still to take was the tape before's
     if (now < 0) return;
-    p.check_whole = 1;                                    // after the put-back, when there is one
     if (was_made) { made(now); return; }
 #if TAPE_PLAN_RESTORE
     if (now != before) {
@@ -1091,7 +1049,6 @@ static void give_up() {
 #if TAPE_PLAN_RESTORE
     if (p.work == BACK_COPY) p.back_again = 1;            // the put-back begun again once the disk mode closes
 #endif
-    if (p.whole_taking) { p.whole_taking = 0; p.check_whole = 1; }   // the set taken again once the disk mode closes
     p.work = IDLE;
 }
 
@@ -1164,8 +1121,7 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         p.noted_slot[1] = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 17 : 7, p.tape + 1);
-        if (p.tape >= 0) p.check_whole = 1;
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 18 : 7, p.tape + 1);
 #if TAPE_PLAN_RESTORE
         // v15: the tape the unit boots on is already loaded, so load() will not run for it on its own.
         // Fire the put-back here, the same as a tape switch would, so the tape's op1f_engine /
@@ -1264,17 +1220,6 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
 #endif
     if (p.settle) { --p.settle; return; }
     if (p.tape < 0) return;
-    if (p.check_whole) {
-        p.check_whole = 0;
-        p.whole_kinds = missing_kinds(p.tape);
-        return;
-    }
-    if (p.whole_kinds) {
-        u32 kind = (p.whole_kinds & 1u) ? 0u : 1u;
-        p.whole_kinds &= ~(1u << kind);
-        take_whole(kind);
-        return;
-    }
     if (!p.known[0]) { baseline(0); return; }
     if (!p.known[1]) { baseline(1); return; }
 #if TAPE_PLAN_RESTORE
