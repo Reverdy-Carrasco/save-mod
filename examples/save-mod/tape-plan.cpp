@@ -132,8 +132,15 @@
 
 typedef unsigned int u32;
 
-extern "C" const Op1fCard op1f_card_save_mod OP1F_NAMED("op1f_card_save_mod");
+extern "C" const Op1fCard op1f_card_save_mod_beta OP1F_NAMED("op1f_card_save_mod_beta");
 extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsigned made) OP1F_NAMED("save_mod_slots_frame");
+
+// v17 (save mod beta): the bridge to save-mod.cpp for the last-slot persistence. Both run on the
+// display thread, so no synchronisation is needed. OP1F_NAMED on the declarations is required —
+// without it, the linker would look for an underscore-prefixed symbol and the pack's check would
+// show them in `wants:` instead of resolving intra-pack.
+extern "C" void save_mod_note_slot(unsigned kind, int slot) OP1F_NAMED("save_mod_note_slot");
+extern "C" int save_mod_last_slot(unsigned kind) OP1F_NAMED("save_mod_last_slot");
 
 #ifndef SAVE_MOD_HOST
 typedef int (*FileSizeFn)(const char* path);
@@ -221,7 +228,9 @@ using plan::Span;
 
 enum { KINDS = 2, SLOTS = plan::SLOTS, TAPES = 8, TEXT_ROOM = 65536, CHUNK = 65536, CHUNK_SMALL = 32768,
        POLL_FRAMES = 30, PATH_ROOM = 64, LINES_MOST = 160, NAMES_SAID = 64, SETTLE_FRAMES = 60, NAME_ROOM = 32,
-       ALL_SLOTS = 0xff };
+       ALL_SLOTS = 0xff,
+       ACTIVITY_COOLDOWN_FRAMES = 60,   // v17c: ~1 s to wait after a user activity (slot change, mode switch) before the pre-fetch resumes
+       BOOT_WAIT_FRAMES = 300 };    // v17b: ~5 s of wait before the boot back_begin, to let the firmware finish loading drum samples (a read_whole() competing with those yaffs reads is what spikes a single frame to ~250 ms)
 
 static const char LOG_FILE[] = "op1f/save_mod_slots.cpp";   // the log shows "save_mod_slots"
 static const char* const KIND_NAME[2] = { "synth", "drum" };
@@ -300,6 +309,12 @@ static struct {
     Span back_slots[SLOTS];                               // v11: the tape's objects of the put-back, in tape_text
     u32 asked;                                            // 1 + the kind of an ask the interface has not taken yet
     u32 asked_frames, applied;
+    u32 pending_mask[KINDS];                              // v17: slots that differ from the unit's and wait for the owner to select them for restore
+    u32 chain_kinds;                                      // v17: 1 when back_kind_done should chain to the other kind (boot and tape switch), 0 for a single-slot restore from apply_frame
+    int noted_slot[KINDS];                                // v17: the last slot save_mod_note_slot was told for each kind (-1 for none); avoids a cross-file call every frame
+    u32 activity_cooldown;                                // v17c: frames remaining before pre-fetch can run after a detected user activity (slot change). At 0 and pending non-empty, pre-fetch triggers at the next IDLE frame — so after a tape switch (no activity yet), pre-fetch kicks in right after the SETTLE period, 2-3 s earlier than v17b.
+    u32 boot_wait;                                        // v17b: frames left before the boot back_begin runs, to avoid competing with the firmware's drum sample loads
+    u32 chain_drum_next;                                  // v17b: 1 when back_begin(1) should run at the NEXT frame (lissage: synth finished this frame, drum on the next, not both in one)
 #endif
 } p;
 
@@ -742,8 +757,13 @@ static void back_job(u32 arg) {
 
 static void back_next_sample();
 
-// The put-back of one kind: what the tape's file keeps and differs from the unit's.
-static void back_begin(u32 kind) {
+// v17 (save mod beta): the put-back of one kind, limited to the slots the owner is deemed to be
+// about to play. `scan_mask` names those slots (bits 0..7, bit k for slot k+1); every slot that
+// differs from the unit's and is NOT in scan_mask is dropped into p.pending_mask[kind] for a later
+// on-demand restore from apply_frame when the owner actually selects it. In version 16 and before,
+// this function was called with every slot by design (scan_mask effectively ALL_SLOTS), which piled
+// list_presets() + list_loads() + STOCK_POST() in a single frame and stole the audio for 251 ms.
+static void back_begin_with_mask(u32 kind, u32 scan_mask) {
     p.back_kind = kind;
     char path[PATH_ROOM];
     tape_slots_path(path, p.tape, kind);
@@ -752,14 +772,19 @@ static void back_begin(u32 kind) {
     u32 ignored = 0;
     p.mask = 0;
     p.sample_mask = 0;
-    if (got == -1) return;                                // the tape keeps none of this kind: the slots stay
+    if (got == -1) {                                      // the tape keeps none of this kind: nothing to restore
+        p.pending_mask[kind] = 0;
+        return;
+    }
     if (got < 0 || !plan::object_slots(tape_text, (u32)got, tape_slots, &ignored)) {
         say_text(2, 11, "save_mod_slots: the %s file of tape %d is not a JSON object of slots (%d): nothing put back", KIND_NAME[kind], p.tape + 1, got);
+        p.pending_mask[kind] = 0;
         return;
     }
     if (ignored) say_text(2, 12, "save_mod_slots: the %s file of tape %d names %d member(s) that are no slot: ignored", KIND_NAME[kind], p.tape + 1, (int)ignored);
-    if (!read_unit(kind)) return;
+    if (!read_unit(kind)) { p.pending_mask[kind] = 0; return; }
     p.list_mask = 0;
+    u32 full_mask = 0;                                    // v17: every slot that differs, whether in scan_mask or not
     char raw[PATH_ROOM];
     for (u32 k = 0; k < (u32)SLOTS; ++k) {
         p.back_slots[k] = tape_slots[k];
@@ -781,6 +806,8 @@ static void back_begin(u32 kind) {
         }
         if (plan::merged_same(tape_text, tape_slots[k], unit_text, p.unit_slots[k], chunk, p.unit_values[k]) &&
             (!sample || tape_size == p.unit_sizes[k])) continue;
+        full_mask |= 1u << k;
+        if (!((scan_mask >> k) & 1u)) continue;           // v17: deferred to pending_mask
         p.mask |= 1u << k;
         if (sample) p.sample_mask |= 1u << k;
         else if (kind == 0) p.list_mask |= 1u << k;       // v11: through the list's job, which the base watches
@@ -791,11 +818,23 @@ static void back_begin(u32 kind) {
             say_name(3, 22, "save_mod_slots: %s slot %d of tape %d to be put back: '%s'", KIND_NAME[kind], (int)k + 1, p.tape + 1, name);
         }
     }
+    // Slots that differ but were not named in scan_mask wait for the owner.
+    p.pending_mask[kind] = full_mask & ~scan_mask;
     if (!p.mask) return;
     put(job_path, 0, path);
     p.slot = 0;
     p.work = BACK_COPY;
     back_next_sample();
+}
+
+// v17: the lazy put-back for a tape load or a tape switch. Pre-loads only the slot the owner was
+// last on (save-mod.cpp keeps save_mod.last_slot_{synth,drum} in the tape's member); the others go
+// into p.pending_mask. The owner meets the slot they left on in ~500 ms, the seven others in a
+// few hundred ms each as they select them.
+static void back_begin(u32 kind) {
+    int hint = save_mod_last_slot(kind);
+    u32 scan_mask = (hint >= 0 && hint < (int)SLOTS) ? (1u << (u32)hint) : 0u;
+    back_begin_with_mask(kind, scan_mask);
 }
 
 static void back_post();
@@ -929,10 +968,15 @@ static void back_wait_frame() {
 
 static void back_kind_done() {
     p.work = IDLE;
-    if (p.back_kind == 0) {
-        back_begin(1);
-        if (p.work != IDLE) return;
+    if (p.back_kind == 0 && p.chain_kinds) {              // v17: chain only at boot / tape switch, not for a single-slot lazy restore
+        // v17b: defer back_begin(1) to the next frame instead of running it here, so that the two
+        // reads of tape_text + user/*.json + user/pf/.sounds are spread over two frames rather
+        // than piled in one (which is what caused the 258 ms single-frame spike v17 still showed).
+        p.chain_drum_next = 1;
+        return;
     }
+    p.chain_kinds = 0;                                    // v17: a chain is one-shot
+    p.chain_drum_next = 0;                                // v17b: cleared whenever the chain is done or skipped
     p.known[0] = 0;
     p.known[1] = 0;
     p.settle = SETTLE_FRAMES;                             // the unit's own writes of what was put on, then the baseline
@@ -940,7 +984,31 @@ static void back_kind_done() {
 
 // Each frame: a slot put back whose engine has not taken it, applied by the interface when the unit is on its
 // instrument and the slot is the current one. One ask at a time: the next waits for the interface's flag.
+//
+// v17 additions:
+//   - the slot the owner is on, for the instrument the unit shows, is noted to save-mod.cpp once a change (not every
+//     frame: the cross-file call is kept to transitions). save-mod.cpp lands it in save_mod.last_slot_{synth,drum} of
+//     the tape's member, so the next load of this tape can pre-load it alone;
+//   - a slot the owner selects that is in p.pending_mask[kind] triggers a single-slot back_begin for that slot: the
+//     seven other slots that differ from the unit's at the load stay deferred until the owner wants them, which keeps
+//     the audio frames out of the one-shot pile-up of version 16.
 static void apply_frame() {
+    // v17: note the current slot to save-mod.cpp whenever the owner changed slot on the shown instrument.
+    for (u32 kind = 0; kind < (u32)KINDS; ++kind) {
+        int seen = -1;
+        if (RD32(INSTRUMENT_A) == kind && RD32(INSTRUMENT_B) == kind) {
+            u32 slot = RD32(kind ? CURRENT_DRUM : CURRENT_SYNTH);
+            if (slot < (u32)SLOTS) seen = (int)slot;
+        }
+        if (seen != p.noted_slot[kind]) {
+            p.noted_slot[kind] = seen;
+            if (seen >= 0) save_mod_note_slot(kind, seen);   // -1 is not sent: the slot stays as it was on the tape
+            // v17c: treat this as user activity — reload the cooldown so the background pre-fetch
+            // pauses for a second, giving the owner room to react without the display thread being
+            // busy with another slot's I/O.
+            if (seen >= 0) p.activity_cooldown = (u32)ACTIVITY_COOLDOWN_FRAMES;
+        }
+    }
     if (p.work == BACK_WAIT) return;                      // v11: the list's jobs ask the interface themselves meanwhile
     if (p.asked) {
         u32 kind = p.asked - 1u;
@@ -965,6 +1033,20 @@ static void apply_frame() {
         if (++p.applied <= 32u) say_text(3, 27, "save_mod_slots: %s slot %d asked of the interface: its engine takes the sound put back", KIND_NAME[kind], (int)slot + 1);
         return;
     }
+    // v17: owner just selected a slot whose values were deferred at the load. Fire the single-slot restore here; it
+    // runs on the display thread, spreads over BACK_COPY frames the usual way, and the engine applies at BACK_WAIT's
+    // end through this same apply_frame on a later pass.
+    if (p.work != IDLE) return;
+    for (u32 kind = 0; kind < (u32)KINDS; ++kind) {
+        if (!p.pending_mask[kind]) continue;
+        if (RD32(INSTRUMENT_A) != kind || RD32(INSTRUMENT_B) != kind) continue;
+        u32 slot = RD32(kind ? CURRENT_DRUM : CURRENT_SYNTH);
+        if (slot >= (u32)SLOTS || !((p.pending_mask[kind] >> slot) & 1u)) continue;
+        // chain_kinds stays 0: only this slot, not the other kind.
+        back_begin_with_mask(kind, 1u << slot);
+        if (p.work == IDLE) p.pending_mask[kind] &= ~(1u << slot);   // nothing to do (file gone, already matching): drop the bit
+        return;
+    }
 }
 #endif
 
@@ -986,6 +1068,10 @@ static void load() {
     if (was_made) { made(now); return; }
 #if TAPE_PLAN_RESTORE
     if (now != before) {
+        // v17: reset pending slots of the tape before, and ask back_kind_done to chain to the drum once synth is done.
+        p.pending_mask[0] = 0;
+        p.pending_mask[1] = 0;
+        p.chain_kinds = 1;
         back_begin(0);
         if (p.work == IDLE) back_kind_done();
         return;
@@ -1074,26 +1160,37 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
         migrate_from_v13();
         p.copy.from = -1;
         p.copy.to = -1;
+        p.noted_slot[0] = -1;                             // v17: no slot noted yet
+        p.noted_slot[1] = -1;
         int tape = STOCK_TAPE_NOW();
         p.tape = tape >= 0 && tape < (int)TAPES ? tape : -1;
-        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 16 : 7, p.tape + 1);
+        say(3, 20, "save_mod_slots: version %d, the slots kept with each tape; the unit is on tape %d", TAPE_PLAN_RESTORE ? 17 : 7, p.tape + 1);
         if (p.tape >= 0) p.check_whole = 1;
 #if TAPE_PLAN_RESTORE
         // v15: the tape the unit boots on is already loaded, so load() will not run for it on its own.
-        // Fire the put-back here, the same as a tape switch would: back_begin reads the tape's folder, takes the
-        // slots that differ from user/*_slots.json + .sounds, and sends the synth's non-sampler slots through the
-        // firmware's sound-list job, which the base watches at its L1/L2. That is the only path by which the
-        // tape's op1f_engine / op1f_effect / packs' values reach the base at the start: without it, the base
-        // keeps whatever .sounds held, and a pack's effect saved on this tape but not reflected in .sounds (set
-        // on another tape between the save and the reboot) is never posed.
+        // Fire the put-back here, the same as a tape switch would, so the tape's op1f_engine /
+        // op1f_effect / packs' values reach the base at the start.
+        // v17: back_begin is lazy — it pre-loads only the slot kept in save_mod.last_slot_{kind}.
+        // v17b: and the boot back_begin is deferred by BOOT_WAIT_FRAMES, because at the first frame
+        // the firmware is still streaming the drum samples from yaffs and any read_whole() we issue
+        // competes for the same I/O. Without this defer, a single save_mod_slots frame spikes to
+        // ~250 ms around 2-3 s after boot (v17 log 15:49 line 155).
         if (p.tape >= 0) {
+            p.chain_kinds = 1;                            // v17: chain to drum after synth
+            p.boot_wait = (u32)BOOT_WAIT_FRAMES;          // v17b: fire back_begin(0) only after the firmware's own loads are done
+        }
+#endif
+    }
+#if TAPE_PLAN_RESTORE
+    // v17b: once the boot wait is over, run what used to live in the first-frame block above:
+    // back_begin(0) + the v16 TYPE_WORDS pre-write + the chain to drum via back_kind_done. One
+    // frame of work only — if back_begin fills BACK_COPY, the state machine takes over from there.
+    if (p.boot_wait) {
+        --p.boot_wait;
+        if (p.boot_wait == 0 && p.tape >= 0) {
             back_begin(0);
-            // v16: for synth slots where .sounds holds op1f_engine, force TYPE_WORDS = DSYNTH so the base's own
-            // ride (posed at its first_frame from OP1F_KEPT_START) holds. Without it, the engines frame drops the
-            // ride within a few frames because TYPE_WORDS[k] is whatever the firmware's factory last wrote (not
-            // DSYNTH for a slot the owner has not played). read_values has run inside back_begin and filled
-            // p.unit_values from .sounds into chunk; if back_begin bailed before read_unit (no tape folder),
-            // read_unit by ourselves so the pre-write happens whatever the tape's folder holds.
+            // v16: for synth slots where .sounds holds op1f_engine, force TYPE_WORDS = DSYNTH so
+            // the base's own ride (posed at its first_frame from OP1F_KEPT_START) holds.
             if (p.unit_values[0].end == 0 && p.unit_values[1].end == 0 && p.unit_values[2].end == 0 &&
                 p.unit_values[3].end == 0 && p.unit_values[4].end == 0 && p.unit_values[5].end == 0 &&
                 p.unit_values[6].end == 0 && p.unit_values[7].end == 0) {
@@ -1110,8 +1207,18 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
 #endif
             if (p.work == IDLE) back_kind_done();
         }
-#endif
+        return;                                           // nothing else this frame
     }
+    // v17b: chained drum back_begin, deferred by back_kind_done to the next frame.
+    if (p.chain_drum_next) {
+        p.chain_drum_next = 0;
+        if (p.tape >= 0) {
+            back_begin(1);
+            if (p.work == IDLE) back_kind_done();
+        }
+        return;
+    }
+#endif
     if (loads) {
         p.pending_load = 1;
         if (made_too) p.pending_made = 1;
@@ -1170,6 +1277,45 @@ extern "C" void save_mod_slots_frame(const Op1fFrame* now, unsigned loads, unsig
     }
     if (!p.known[0]) { baseline(0); return; }
     if (!p.known[1]) { baseline(1); return; }
+#if TAPE_PLAN_RESTORE
+    // v17c: background pre-fetch of pending slots, gated by activity_cooldown instead of a plain
+    // IDLE counter. activity_cooldown is reloaded to ACTIVITY_COOLDOWN_FRAMES (~1 s) by apply_frame
+    // whenever the owner is seen on a new slot — so after a tape switch (no slot change activity
+    // yet) the cooldown is 0 and pre-fetch starts immediately at the next IDLE frame. While the
+    // cooldown counts down, we only tick it and skip pre-fetch; apply_frame still fires on-demand
+    // restores if the owner selects a pending slot. BACK_COPY is chunked and non-blocking; if the
+    // owner clicks another slot mid-pre-fetch, apply_frame sees p.work != IDLE and lets it finish.
+    if (p.activity_cooldown) { --p.activity_cooldown; }
+    else {
+        u32 any_pending = p.pending_mask[0] | p.pending_mask[1];
+        if (any_pending) {
+            u32 pick_kind = p.pending_mask[0] ? 0u : 1u;
+            u32 mask = p.pending_mask[pick_kind];
+            u32 pick_slot = (u32)SLOTS;
+            int cur = -1;
+            if (RD32(INSTRUMENT_A) == pick_kind && RD32(INSTRUMENT_B) == pick_kind) {
+                u32 s = RD32(pick_kind ? CURRENT_DRUM : CURRENT_SYNTH);
+                if (s < (u32)SLOTS) cur = (int)s;
+            }
+            if (cur >= 0) {
+                for (int dist = 1; dist < (int)SLOTS && pick_slot == (u32)SLOTS; ++dist) {
+                    int cand = cur + dist;
+                    if (cand < (int)SLOTS && ((mask >> cand) & 1u)) { pick_slot = (u32)cand; break; }
+                    cand = cur - dist;
+                    if (cand >= 0 && ((mask >> cand) & 1u)) { pick_slot = (u32)cand; break; }
+                }
+            }
+            if (pick_slot == (u32)SLOTS) {                 // fallback: lowest bit
+                pick_slot = 0;
+                while (!((mask >> pick_slot) & 1u)) ++pick_slot;
+            }
+            // chain_kinds stays 0: single slot, no chain to the other kind.
+            back_begin_with_mask(pick_kind, 1u << pick_slot);
+            if (p.work == IDLE) p.pending_mask[pick_kind] &= ~(1u << pick_slot);   // nothing to do: drop the bit so we don't retry it every frame
+            return;
+        }
+    }
+#endif
     if (++p.poll_frames < (u32)POLL_FRAMES) return;
     p.poll_frames = 0;
     p.poll_kind ^= 1u;
